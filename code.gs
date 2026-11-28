@@ -290,6 +290,33 @@ function setupTriggers() {
   });
 
 
+  const fifteenMinuteTriggers = [
+    'triggered_syncCalendar',
+    'triggered_synctasks'
+  ];
+
+
+  fifteenMinuteTriggers.forEach(function(functionName) {
+    try {
+      ScriptApp.newTrigger(functionName)
+        .timeBased()
+        .everyMinutes(15)
+        .withFailureNotificationFrequency(ScriptApp.FailureNotificationFrequency.HOURLY)
+        .create();
+      Logger.log(`Successfully created 15-minute trigger for ${functionName} with hourly error notifications.`);
+      createdCount++;
+    } catch (e) {
+      Logger.log(`Warning: Could not set failure notification frequency for ${functionName}. Error: ${e.message}. Creating trigger without notification setting.`);
+      ScriptApp.newTrigger(functionName)
+        .timeBased()
+        .everyMinutes(15)
+        .create();
+      Logger.log(`Successfully created 15-minute trigger for ${functionName} (without error notifications).`);
+      createdCount++;
+    }
+  });
+
+
   try {
     ScriptApp.newTrigger('triggered_makeTagIndex')
       .timeBased()
@@ -2390,5 +2417,1467 @@ function onOpen() {
     } catch (sheetError) {
       Logger.log("Failed to write error to sheet: " + sheetError.toString());
     }
+  }
+}
+
+
+// --- TWO-WAY CALENDAR SYNC (App <-> Google Calendar) ---
+
+const CALENDAR_SYNC_MAP_PROPERTY = 'QNS_CALENDAR_SYNC_MAP';
+
+
+/**
+ * Triggered two-way sync between CapIt ("Calendar Events" sheet) and Google Calendar.
+ * - App -> Google Calendar: creates, updates, and deletes (cancelled) events.
+ * - Google Calendar -> App: adds future/upcoming events (never past events), updates
+ *   modified events, and marks deleted Google Calendar events as cancelled in the sheet.
+ */
+function triggered_syncCalendar() {
+  if (!checkPreferencesFileExists()) { return; }
+  Logger.log("Starting triggered_syncCalendar (two-way: App <-> Google Calendar).");
+
+  const preferences = loadPreferences();
+  if (!preferences) {
+    Logger.log("Failed to load preferences. Aborting calendar sync.");
+    return;
+  }
+
+  const tasksSpreadsheet = findTasksCalendarSpreadsheet(preferences);
+  if (!tasksSpreadsheet) {
+    Logger.log(`Tasks/Calendar spreadsheet "${TASKS_CALENDAR_SPREADSHEET_NAME}" not found. Aborting calendar sync.`);
+    return;
+  }
+
+  const allSheets = tasksSpreadsheet.getSheets();
+  const calSheet = tasksSpreadsheet.getSheetByName(CALENDAR_EVENTS_SHEET_TAB_NAME) ||
+                   allSheets.find(s => s.getName().trim().toLowerCase() === CALENDAR_EVENTS_SHEET_TAB_NAME.toLowerCase());
+  if (!calSheet) {
+    Logger.log(`Tab "${CALENDAR_EVENTS_SHEET_TAB_NAME}" not found in "${tasksSpreadsheet.getName()}". Aborting calendar sync.`);
+    return;
+  }
+
+  let calendar = null;
+  const preferredCalId = preferences.googleCalendarId || preferences.calendarId;
+  if (preferredCalId) {
+    try {
+      calendar = CalendarApp.getCalendarById(String(preferredCalId).trim());
+    } catch (e) {
+      Logger.log(`Could not open calendar by ID "${preferredCalId}": ${e.toString()}`);
+    }
+  }
+  if (!calendar) {
+    calendar = CalendarApp.getDefaultCalendar();
+  }
+  if (!calendar) {
+    Logger.log("Could not access user's Google Calendar. Aborting calendar sync.");
+    return;
+  }
+
+  const calData = calSheet.getDataRange().getValues();
+  if (!calData || calData.length === 0) {
+    Logger.log("Calendar Events sheet is empty (no header row). Aborting.");
+    return;
+  }
+
+  const headerRow = calData[0].map(h => String(h || '').trim().toLowerCase());
+  const findColIdx = (names) => {
+    for (let i = 0; i < names.length; i++) {
+      const idx = headerRow.indexOf(names[i].toLowerCase());
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const colIdx = {
+    id: findColIdx(['id', 'event_id']),
+    account: findColIdx(['account']),
+    title: findColIdx(['title', 'event_title', 'name', 'summary']),
+    status: findColIdx(['status']),
+    eventDate: findColIdx(['event_date', 'start_date', 'date']),
+    eventTime: findColIdx(['event_time', 'start_time', 'time']),
+    endDate: findColIdx(['end_date']),
+    endTime: findColIdx(['end_time']),
+    location: findColIdx(['location', 'address']),
+    note: findColIdx(['note', 'description', 'notes']),
+    noteLink: findColIdx(['note_link', 'link', 'url']),
+    tag: findColIdx(['tag', 'category']),
+    alarm: findColIdx(['alarm_datetime']),
+    assocNote: findColIdx(['associated_note_id']),
+    createdAt: findColIdx(['created_at', 'date_created']),
+    cancelledAt: findColIdx(['cancelled_at', 'date_cancelled']),
+    repeat: findColIdx(['repeat_json', 'repeat'])
+  };
+
+  if (colIdx.title === -1 || colIdx.eventDate === -1) {
+    Logger.log("Calendar Events sheet is missing required 'title' or 'event_date' column. Aborting.");
+    return;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const userAccount = preferences.yourGmailAddress ? String(preferences.yourGmailAddress).trim().toLowerCase() : '';
+  const syncMap = loadCalendarSyncMap();
+  let mapDirty = false;
+
+  let createdInGcal = 0;
+  let updatedInGcal = 0;
+  let deletedInGcal = 0;
+  let addedFromGcal = 0;
+  let updatedFromGcal = 0;
+  let cancelledFromGcal = 0;
+  let skippedCount = 0;
+
+  const appRowByAppId = {};
+  const gcalIdToAppId = {};
+  const pushedToGcalAppIds = new Set();
+
+  // --- DIRECTION 1: App ("Calendar Events" sheet) -> Google Calendar ---
+  for (let r = 1; r < calData.length; r++) {
+    const row = calData[r];
+    const rowTitle = String(row[colIdx.title] || '').trim();
+    const rawEventDate = row[colIdx.eventDate];
+
+    if (!rowTitle && !rawEventDate) continue;
+
+    if (colIdx.account !== -1 && userAccount) {
+      const rowAccount = String(row[colIdx.account] || '').trim().toLowerCase();
+      if (rowAccount && rowAccount !== userAccount) continue;
+    }
+
+    const rawId = colIdx.id !== -1 ? String(row[colIdx.id] || '').trim() : '';
+    const appEventId = rawId || `row_${r}_${rowTitle}_${String(rawEventDate)}`;
+    const status = colIdx.status !== -1 ? String(row[colIdx.status] || 'open').trim().toLowerCase() : 'open';
+    const existingSync = syncMap[appEventId] || null;
+
+    appRowByAppId[appEventId] = { rowNumber: r + 1, row: row };
+
+    if (status === 'cancelled') {
+      if (existingSync && existingSync.gcalId) {
+        try {
+          const gcalEvent = calendar.getEventById(existingSync.gcalId);
+          if (gcalEvent) {
+            if (gcalEvent.isRecurringEvent()) {
+              gcalEvent.getEventSeries().deleteEventSeries();
+            } else {
+              gcalEvent.deleteEvent();
+            }
+            deletedInGcal++;
+          }
+        } catch (delErr) {
+          Logger.log(`Error deleting cancelled Google Calendar event "${rowTitle}": ${delErr.toString()}`);
+        }
+        delete syncMap[appEventId];
+        mapDirty = true;
+      } else {
+        skippedCount++;
+      }
+      continue;
+    }
+
+    const rawEventTime = colIdx.eventTime !== -1 ? row[colIdx.eventTime] : null;
+    const rawEndDate = colIdx.endDate !== -1 ? row[colIdx.endDate] : null;
+    const rawEndTime = colIdx.endTime !== -1 ? row[colIdx.endTime] : null;
+
+    const parsedTiming = buildCalendarEventTiming(rawEventDate, rawEventTime, rawEndDate, rawEndTime);
+    if (!parsedTiming) {
+      Logger.log(`Skipping event "${rowTitle}" (row ${r + 1}): invalid or missing event_date.`);
+      skippedCount++;
+      continue;
+    }
+
+    const location = colIdx.location !== -1 ? String(row[colIdx.location] || '').trim() : '';
+    const note = colIdx.note !== -1 ? String(row[colIdx.note] || '').trim() : '';
+    const noteLink = colIdx.noteLink !== -1 ? String(row[colIdx.noteLink] || '').trim() : '';
+    const tag = colIdx.tag !== -1 ? String(row[colIdx.tag] || '').trim() : '';
+    const assocNoteId = colIdx.assocNote !== -1 ? String(row[colIdx.assocNote] || '').trim() : '';
+    const repeatJsonStr = colIdx.repeat !== -1 ? String(row[colIdx.repeat] || '').trim() : '';
+    const alarmDate = colIdx.alarm !== -1 ? parseSheetDate(row[colIdx.alarm]) : null;
+
+    const description = buildEventDescription(note, tag, noteLink, assocNoteId);
+    const appHash = computeEventSyncHash({
+      title: rowTitle,
+      status: status,
+      isAllDay: parsedTiming.isAllDay,
+      startMs: parsedTiming.start.getTime(),
+      endMs: parsedTiming.end.getTime(),
+      location: location,
+      description: description,
+      repeatJson: repeatJsonStr,
+      alarmMs: alarmDate ? alarmDate.getTime() : 0
+    });
+    const expectedGcalHash = computeGcalFieldsHash(
+      rowTitle,
+      parsedTiming.isAllDay,
+      parsedTiming.start.getTime(),
+      parsedTiming.end.getTime(),
+      location,
+      description
+    );
+
+    let gcalEvent = null;
+    if (existingSync && existingSync.gcalId) {
+      try {
+        gcalEvent = calendar.getEventById(existingSync.gcalId);
+      } catch (lookupErr) {
+        gcalEvent = null;
+      }
+    }
+
+    // If previously synced, unchanged in App, but missing in GCal -> deleted in Google Calendar
+    if (existingSync && existingSync.gcalId && !gcalEvent && existingSync.hash === appHash) {
+      if (colIdx.status !== -1) {
+        calSheet.getRange(r + 1, colIdx.status + 1).setValue('cancelled');
+      }
+      if (colIdx.cancelledAt !== -1) {
+        calSheet.getRange(r + 1, colIdx.cancelledAt + 1).setValue(Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss'));
+      }
+      delete syncMap[appEventId];
+      mapDirty = true;
+      cancelledFromGcal++;
+      continue;
+    }
+
+    if (gcalEvent) {
+      gcalIdToAppId[gcalEvent.getId()] = appEventId;
+      if (existingSync && existingSync.hash === appHash) {
+        continue; // Unchanged in App; Direction 2 will check if GCal changed
+      }
+    }
+
+    // If completed and never synced, skip creating historical completed events
+    if (!gcalEvent && status === 'completed') {
+      skippedCount++;
+      continue;
+    }
+
+    const eventOptions = {
+      description: description,
+      location: location
+    };
+
+    try {
+      if (gcalEvent) {
+        if (gcalEvent.isRecurringEvent()) {
+          const series = gcalEvent.getEventSeries();
+          series.setTitle(rowTitle);
+          series.setDescription(description);
+          series.setLocation(location);
+          applyEventReminder(series, parsedTiming.start, alarmDate);
+        } else {
+          gcalEvent.setTitle(rowTitle);
+          if (parsedTiming.isAllDay) {
+            gcalEvent.setAllDayDates(parsedTiming.start, parsedTiming.end);
+          } else {
+            gcalEvent.setTime(parsedTiming.start, parsedTiming.end);
+          }
+          gcalEvent.setDescription(description);
+          gcalEvent.setLocation(location);
+          applyEventReminder(gcalEvent, parsedTiming.start, alarmDate);
+        }
+        syncMap[appEventId] = { gcalId: gcalEvent.getId(), hash: appHash, gcalHash: expectedGcalHash };
+        gcalIdToAppId[gcalEvent.getId()] = appEventId;
+        pushedToGcalAppIds.add(appEventId);
+        mapDirty = true;
+        updatedInGcal++;
+      } else {
+        const recurrence = buildCalendarRecurrence(repeatJsonStr);
+        let createdObj = null;
+
+        if (recurrence) {
+          if (parsedTiming.isAllDay) {
+            createdObj = calendar.createAllDayEventSeries(rowTitle, parsedTiming.start, recurrence, eventOptions);
+          } else {
+            createdObj = calendar.createEventSeries(rowTitle, parsedTiming.start, parsedTiming.end, recurrence, eventOptions);
+          }
+        } else {
+          if (parsedTiming.isAllDay) {
+            createdObj = calendar.createAllDayEvent(rowTitle, parsedTiming.start, parsedTiming.end, eventOptions);
+          } else {
+            createdObj = calendar.createEvent(rowTitle, parsedTiming.start, parsedTiming.end, eventOptions);
+          }
+        }
+
+        if (createdObj) {
+          try {
+            createdObj.setTag('capitEventId', appEventId);
+          } catch (tagErr) {
+            Logger.log(`Warning: Could not set tag on Google Calendar event "${rowTitle}": ${tagErr.toString()}`);
+          }
+          applyEventReminder(createdObj, parsedTiming.start, alarmDate);
+          const createdId = createdObj.getId();
+          syncMap[appEventId] = { gcalId: createdId, hash: appHash, gcalHash: expectedGcalHash };
+          gcalIdToAppId[createdId] = appEventId;
+          pushedToGcalAppIds.add(appEventId);
+          mapDirty = true;
+          createdInGcal++;
+        }
+      }
+    } catch (syncErr) {
+      Logger.log(`ERROR syncing event "${rowTitle}" (ID: ${appEventId}) to Google Calendar: ${syncErr.toString()}`);
+    }
+  }
+
+  // --- DIRECTION 2: Google Calendar -> App ("Calendar Events" sheet, upcoming events only) ---
+  try {
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const windowEnd = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
+    const gcalEvents = calendar.getEvents(todayMidnight, windowEnd);
+    const processedSeriesIds = new Set();
+
+    for (let i = 0; i < gcalEvents.length; i++) {
+      const gcalEvent = gcalEvents[i];
+      const gcalId = gcalEvent.getId();
+      const isAllDay = gcalEvent.isAllDayEvent();
+      const gcalTiming = extractGcalEventTiming(gcalEvent, isAllDay);
+
+      const gcalTitle = String(gcalEvent.getTitle() || 'Untitled Event').trim();
+      const gcalLocation = String(gcalEvent.getLocation() || '').trim();
+      const gcalDescription = String(gcalEvent.getDescription() || '').trim();
+      const currentGcalHash = computeGcalFieldsHash(
+        gcalTitle,
+        isAllDay,
+        gcalTiming.start.getTime(),
+        gcalTiming.end.getTime(),
+        gcalLocation,
+        gcalDescription
+      );
+
+      let mappedAppId = gcalIdToAppId[gcalId] || null;
+      if (!mappedAppId) {
+        try {
+          const taggedId = gcalEvent.getTag('capitEventId');
+          if (taggedId && appRowByAppId[taggedId]) {
+            mappedAppId = taggedId;
+          }
+        } catch (tagReadErr) {
+          // Ignore if tag cannot be read
+        }
+      }
+
+      if (mappedAppId && appRowByAppId[mappedAppId]) {
+        // Already linked to an App row: pull updates if GCal changed and App didn't just push
+        if (pushedToGcalAppIds.has(mappedAppId)) continue;
+
+        const existingSync = syncMap[mappedAppId];
+        if (existingSync && existingSync.gcalHash === currentGcalHash) {
+          continue;
+        }
+
+        const rowInfo = appRowByAppId[mappedAppId];
+        const rowNum = rowInfo.rowNumber;
+        const cleanNote = stripAutoDescriptionMetadata(gcalDescription);
+
+        updateSheetRowFromGcal(calSheet, rowNum, colIdx, gcalTitle, gcalTiming, gcalLocation, cleanNote, tz);
+
+        const row = rowInfo.row;
+        const status = colIdx.status !== -1 ? String(row[colIdx.status] || 'open').trim().toLowerCase() : 'open';
+        const noteLink = colIdx.noteLink !== -1 ? String(row[colIdx.noteLink] || '').trim() : '';
+        const tag = colIdx.tag !== -1 ? String(row[colIdx.tag] || '').trim() : '';
+        const assocNoteId = colIdx.assocNote !== -1 ? String(row[colIdx.assocNote] || '').trim() : '';
+        const repeatJsonStr = colIdx.repeat !== -1 ? String(row[colIdx.repeat] || '').trim() : '';
+        const alarmDate = colIdx.alarm !== -1 ? parseSheetDate(row[colIdx.alarm]) : null;
+        const rebuiltDesc = buildEventDescription(cleanNote, tag, noteLink, assocNoteId);
+
+        const updatedAppHash = computeEventSyncHash({
+          title: gcalTitle,
+          status: status,
+          isAllDay: isAllDay,
+          startMs: gcalTiming.start.getTime(),
+          endMs: gcalTiming.end.getTime(),
+          location: gcalLocation,
+          description: rebuiltDesc,
+          repeatJson: repeatJsonStr,
+          alarmMs: alarmDate ? alarmDate.getTime() : 0
+        });
+
+        syncMap[mappedAppId] = { gcalId: gcalId, hash: updatedAppHash, gcalHash: currentGcalHash };
+        mapDirty = true;
+        updatedFromGcal++;
+        continue;
+      }
+
+      // New event from Google Calendar: do NOT add any past events
+      if (isAllDay) {
+        if (gcalTiming.start.getTime() < todayMidnight.getTime()) continue;
+      } else {
+        if (gcalTiming.start.getTime() < now.getTime()) continue;
+      }
+
+      // Deduplicate recurring series so we don't insert every future occurrence as a separate row
+      if (gcalEvent.isRecurringEvent()) {
+        try {
+          const seriesId = gcalEvent.getEventSeries().getId();
+          if (processedSeriesIds.has(seriesId)) continue;
+          processedSeriesIds.add(seriesId);
+        } catch (seriesErr) {
+          // Fallback to single occurrence if series ID unavailable
+        }
+      }
+
+      const newAppId = 'gcal_' + Utilities.getUuid().replace(/-/g, '').substring(0, 16);
+      const newRow = new Array(headerRow.length).fill('');
+
+      if (colIdx.id !== -1) newRow[colIdx.id] = newAppId;
+      if (colIdx.account !== -1) newRow[colIdx.account] = preferences.yourGmailAddress || '';
+      if (colIdx.title !== -1) newRow[colIdx.title] = gcalTitle;
+      if (colIdx.status !== -1) newRow[colIdx.status] = 'open';
+      if (colIdx.eventDate !== -1) newRow[colIdx.eventDate] = Utilities.formatDate(gcalTiming.start, tz, 'yyyy-MM-dd');
+      if (colIdx.eventTime !== -1) newRow[colIdx.eventTime] = isAllDay ? '' : Utilities.formatDate(gcalTiming.start, tz, 'HH:mm');
+
+      const sheetEndDate = isAllDay
+        ? new Date(gcalTiming.end.getFullYear(), gcalTiming.end.getMonth(), gcalTiming.end.getDate() - 1)
+        : gcalTiming.end;
+      if (colIdx.endDate !== -1) newRow[colIdx.endDate] = Utilities.formatDate(sheetEndDate, tz, 'yyyy-MM-dd');
+      if (colIdx.endTime !== -1) newRow[colIdx.endTime] = isAllDay ? '' : Utilities.formatDate(gcalTiming.end, tz, 'HH:mm');
+      if (colIdx.location !== -1) newRow[colIdx.location] = gcalLocation;
+      if (colIdx.note !== -1) newRow[colIdx.note] = gcalDescription;
+      if (colIdx.createdAt !== -1) newRow[colIdx.createdAt] = Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm:ss');
+
+      calSheet.appendRow(newRow);
+
+      try {
+        gcalEvent.setTag('capitEventId', newAppId);
+      } catch (tagSetErr) {
+        // Read-only or shared calendar event; mapping in syncMap still prevents duplicates
+      }
+
+      const newAppHash = computeEventSyncHash({
+        title: gcalTitle,
+        status: 'open',
+        isAllDay: isAllDay,
+        startMs: gcalTiming.start.getTime(),
+        endMs: gcalTiming.end.getTime(),
+        location: gcalLocation,
+        description: gcalDescription,
+        repeatJson: '',
+        alarmMs: 0
+      });
+
+      syncMap[newAppId] = { gcalId: gcalId, hash: newAppHash, gcalHash: currentGcalHash };
+      gcalIdToAppId[gcalId] = newAppId;
+      mapDirty = true;
+      addedFromGcal++;
+    }
+  } catch (pullErr) {
+    Logger.log(`ERROR pulling events from Google Calendar: ${pullErr.toString()}`);
+  }
+
+  if (mapDirty) {
+    saveCalendarSyncMap(syncMap);
+  }
+
+  Logger.log(
+    `triggered_syncCalendar completed. ` +
+    `App->GCal [Created: ${createdInGcal}, Updated: ${updatedInGcal}, Deleted: ${deletedInGcal}], ` +
+    `GCal->App [Added: ${addedFromGcal}, Updated: ${updatedFromGcal}, Cancelled: ${cancelledFromGcal}], ` +
+    `Skipped: ${skippedCount}.`
+  );
+}
+
+
+/**
+ * Extracts normalized { isAllDay, start, end } timing from a Google Calendar event.
+ */
+function extractGcalEventTiming(gcalEvent, isAllDay) {
+  if (isAllDay) {
+    const startRaw = gcalEvent.getAllDayStartDate();
+    const endRaw = gcalEvent.getAllDayEndDate();
+    const start = new Date(startRaw.getFullYear(), startRaw.getMonth(), startRaw.getDate());
+    const end = new Date(endRaw.getFullYear(), endRaw.getMonth(), endRaw.getDate());
+    return { isAllDay: true, start: start, end: end };
+  }
+  return {
+    isAllDay: false,
+    start: gcalEvent.getStartTime(),
+    end: gcalEvent.getEndTime()
+  };
+}
+
+
+/**
+ * Updates an existing row in the "Calendar Events" sheet from a modified Google Calendar event.
+ */
+function updateSheetRowFromGcal(calSheet, rowNum, colIdx, title, timing, location, note, tz) {
+  if (colIdx.title !== -1) calSheet.getRange(rowNum, colIdx.title + 1).setValue(title);
+  if (colIdx.eventDate !== -1) calSheet.getRange(rowNum, colIdx.eventDate + 1).setValue(Utilities.formatDate(timing.start, tz, 'yyyy-MM-dd'));
+  if (colIdx.eventTime !== -1) calSheet.getRange(rowNum, colIdx.eventTime + 1).setValue(timing.isAllDay ? '' : Utilities.formatDate(timing.start, tz, 'HH:mm'));
+
+  const sheetEndDate = timing.isAllDay
+    ? new Date(timing.end.getFullYear(), timing.end.getMonth(), timing.end.getDate() - 1)
+    : timing.end;
+  if (colIdx.endDate !== -1) calSheet.getRange(rowNum, colIdx.endDate + 1).setValue(Utilities.formatDate(sheetEndDate, tz, 'yyyy-MM-dd'));
+  if (colIdx.endTime !== -1) calSheet.getRange(rowNum, colIdx.endTime + 1).setValue(timing.isAllDay ? '' : Utilities.formatDate(timing.end, tz, 'HH:mm'));
+  if (colIdx.location !== -1) calSheet.getRange(rowNum, colIdx.location + 1).setValue(location);
+  if (colIdx.note !== -1) calSheet.getRange(rowNum, colIdx.note + 1).setValue(note);
+}
+
+
+/**
+ * Strips auto-appended Tag/Link/Associated Note metadata lines from a Google Calendar description.
+ */
+function stripAutoDescriptionMetadata(description) {
+  if (!description) return '';
+  return description
+    .split(/\n\n/)
+    .filter(part => !/^(Tag|Link|Associated Note):\s/.test(part.trim()))
+    .join('\n\n')
+    .trim();
+}
+
+
+/**
+ * Computes a hash of the core Google Calendar event fields for two-way change detection.
+ */
+function computeGcalFieldsHash(title, isAllDay, startMs, endMs, location, description) {
+  return computeEventSyncHash({
+    title: title,
+    isAllDay: isAllDay,
+    startMs: startMs,
+    endMs: endMs,
+    location: location,
+    description: description
+  });
+}
+
+
+/**
+ * Locates the CapIt-Tasks-And-Calendar spreadsheet from preferences or Google Drive.
+ */
+function findTasksCalendarSpreadsheet(preferences) {
+  if (preferences && preferences.tasksCalendarFileId) {
+    try {
+      return SpreadsheetApp.openById(preferences.tasksCalendarFileId);
+    } catch (e) {
+      Logger.log(`Failed opening tasks spreadsheet by ID (${preferences.tasksCalendarFileId}): ${e.toString()}`);
+    }
+  }
+
+  const sysFolderIter = DriveApp.getFoldersByName(PREFERENCE_SUB_FOLDER_NAME);
+  if (sysFolderIter.hasNext()) {
+    const sysFolder = sysFolderIter.next();
+    const files = sysFolder.getFilesByName(TASKS_CALENDAR_SPREADSHEET_NAME);
+    if (files.hasNext()) {
+      return SpreadsheetApp.open(files.next());
+    }
+  }
+
+  const files = DriveApp.getFilesByName(TASKS_CALENDAR_SPREADSHEET_NAME);
+  if (files.hasNext()) {
+    return SpreadsheetApp.open(files.next());
+  }
+
+  return null;
+}
+
+
+/**
+ * Parses a time value from a Google Sheets cell (Date object or HH:MM[:SS] / 12h string).
+ * Returns { hours, minutes, seconds } or null if empty/invalid.
+ */
+function parseSheetTimeComponents(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return null;
+    return { hours: val.getHours(), minutes: val.getMinutes(), seconds: val.getSeconds() };
+  }
+  const s = String(val).trim();
+  if (!s) return null;
+
+  const match = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+  if (!match) return null;
+
+  let hours = parseInt(match[1], 10);
+  const minutes = parseInt(match[2], 10);
+  const seconds = match[3] ? parseInt(match[3], 10) : 0;
+  const meridiem = match[4] ? match[4].toUpperCase() : null;
+
+  if (meridiem === 'PM' && hours < 12) hours += 12;
+  if (meridiem === 'AM' && hours === 12) hours = 0;
+
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59) {
+    return null;
+  }
+  return { hours: hours, minutes: minutes, seconds: seconds };
+}
+
+
+/**
+ * Combines sheet date and time cells into { isAllDay, start, end } Date objects.
+ */
+function buildCalendarEventTiming(rawEventDate, rawEventTime, rawEndDate, rawEndTime) {
+  const startDateObj = parseSheetDate(rawEventDate);
+  if (!startDateObj) return null;
+
+  const startTimeParts = parseSheetTimeComponents(rawEventTime);
+  const endDateObj = parseSheetDate(rawEndDate);
+  const endTimeParts = parseSheetTimeComponents(rawEndTime);
+
+  if (!startTimeParts) {
+    const startAllDay = new Date(startDateObj.getFullYear(), startDateObj.getMonth(), startDateObj.getDate());
+    const endBase = endDateObj || startAllDay;
+    // CalendarApp all-day end date is exclusive
+    const endAllDay = new Date(endBase.getFullYear(), endBase.getMonth(), endBase.getDate() + 1);
+    return { isAllDay: true, start: startAllDay, end: endAllDay };
+  }
+
+  const start = new Date(
+    startDateObj.getFullYear(),
+    startDateObj.getMonth(),
+    startDateObj.getDate(),
+    startTimeParts.hours,
+    startTimeParts.minutes,
+    startTimeParts.seconds
+  );
+
+  let end = null;
+  if (endDateObj && endTimeParts) {
+    end = new Date(
+      endDateObj.getFullYear(),
+      endDateObj.getMonth(),
+      endDateObj.getDate(),
+      endTimeParts.hours,
+      endTimeParts.minutes,
+      endTimeParts.seconds
+    );
+  } else if (endTimeParts) {
+    end = new Date(
+      startDateObj.getFullYear(),
+      startDateObj.getMonth(),
+      startDateObj.getDate(),
+      endTimeParts.hours,
+      endTimeParts.minutes,
+      endTimeParts.seconds
+    );
+    if (end.getTime() <= start.getTime()) {
+      end.setDate(end.getDate() + 1);
+    }
+  } else if (endDateObj) {
+    end = new Date(
+      endDateObj.getFullYear(),
+      endDateObj.getMonth(),
+      endDateObj.getDate(),
+      startTimeParts.hours,
+      startTimeParts.minutes,
+      startTimeParts.seconds
+    );
+  }
+
+  if (!end || end.getTime() <= start.getTime()) {
+    end = new Date(start.getTime() + 60 * 60 * 1000);
+  }
+
+  return { isAllDay: false, start: start, end: end };
+}
+
+
+/**
+ * Formats event metadata into a Google Calendar description string.
+ */
+function buildEventDescription(note, tag, noteLink, assocNoteId) {
+  const parts = [];
+  if (note) parts.push(note);
+  if (tag) parts.push(`Tag: ${tag}`);
+  if (noteLink) parts.push(`Link: ${noteLink}`);
+  if (assocNoteId) parts.push(`Associated Note: https://docs.google.com/document/d/${assocNoteId}`);
+  return parts.join('\n\n');
+}
+
+
+/**
+ * Converts a CapIt repeat_json string into a CalendarApp EventRecurrence, or null.
+ */
+function buildCalendarRecurrence(repeatJsonStr) {
+  if (!repeatJsonStr) return null;
+  try {
+    const rule = JSON.parse(repeatJsonStr);
+    if (!rule || !rule.frequency) return null;
+
+    const recurrence = CalendarApp.newRecurrence();
+    const freq = String(rule.frequency).trim().toLowerCase();
+    let recRule = null;
+
+    if (freq === 'daily') recRule = recurrence.addDailyRule();
+    else if (freq === 'weekly') recRule = recurrence.addWeeklyRule();
+    else if (freq === 'monthly') recRule = recurrence.addMonthlyRule();
+    else if (freq === 'yearly') recRule = recurrence.addYearlyRule();
+    else return null;
+
+    const interval = parseInt(rule.interval, 10);
+    if (!isNaN(interval) && interval > 1) {
+      recRule.interval(interval);
+    }
+
+    const ends = rule.ends ? String(rule.ends).trim().toLowerCase() : 'never';
+    if (ends === 'on date' && rule.end_date) {
+      const untilDate = parseSheetDate(rule.end_date);
+      if (untilDate) recRule.until(untilDate);
+    } else if (ends === 'after' && rule.end_occurrences) {
+      const count = parseInt(rule.end_occurrences, 10);
+      if (!isNaN(count) && count > 0) recRule.times(count);
+    }
+
+    return recurrence;
+  } catch (e) {
+    Logger.log(`Invalid repeat_json "${repeatJsonStr}": ${e.toString()}`);
+    return null;
+  }
+}
+
+
+/**
+ * Applies a popup reminder to a CalendarEvent or CalendarEventSeries if alarmDate is valid.
+ */
+function applyEventReminder(gcalObj, startDate, alarmDate) {
+  if (!gcalObj || !alarmDate || !startDate) return;
+  try {
+    const diffMinutes = Math.round((startDate.getTime() - alarmDate.getTime()) / 60000);
+    if (diffMinutes >= 0 && diffMinutes <= 40320) {
+      gcalObj.removeAllReminders();
+      gcalObj.addPopupReminder(diffMinutes);
+    }
+  } catch (e) {
+    Logger.log(`Could not apply reminder: ${e.toString()}`);
+  }
+}
+
+
+/**
+ * Computes a deterministic hash string for change detection during one-way sync.
+ */
+function computeEventSyncHash(fields) {
+  const payload = JSON.stringify(fields);
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, payload);
+  return digest.map(b => ('0' + (b & 0xFF).toString(16)).slice(-2)).join('');
+}
+
+
+/**
+ * Loads the appEventId -> { gcalId, hash } sync map from Script Properties.
+ */
+function loadCalendarSyncMap() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(CALENDAR_SYNC_MAP_PROPERTY);
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    Logger.log(`Error loading calendar sync map: ${e.toString()}`);
+    return {};
+  }
+}
+
+
+/**
+ * Persists the appEventId -> { gcalId, hash } sync map to Script Properties.
+ */
+function saveCalendarSyncMap(syncMap) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(CALENDAR_SYNC_MAP_PROPERTY, JSON.stringify(syncMap));
+  } catch (e) {
+    Logger.log(`Error saving calendar sync map: ${e.toString()}`);
+  }
+}
+
+
+// --- TWO-WAY TASKS SYNC (App <-> Google Tasks, per-list, ignoring "Reminders") ---
+
+const TASKS_SYNC_MAP_PROPERTY = 'QNS_TASKS_SYNC_MAP';
+const CATEGORIES_SHEET_TAB_NAMES = ['Categories', 'Lists', 'Task Lists'];
+
+
+/**
+ * Triggered two-way sync between CapIt ("Tasks" & "Categories" sheets) and Google Tasks.
+ * - Creates a Google Tasks list for each list/category in the app (ignoring "Reminders").
+ * - Syncs tasks two-way between each list in the app and its corresponding Google Tasks list.
+ */
+function triggered_synctasks() {
+  if (!checkPreferencesFileExists()) { return; }
+  Logger.log("Starting triggered_synctasks (two-way: App <-> Google Tasks).");
+
+  if (typeof Tasks === 'undefined' || !Tasks.Tasklists || !Tasks.Tasks) {
+    Logger.log("Google Tasks API Advanced Service is not enabled. Enable 'Tasks API' under Services in the Apps Script editor. Aborting.");
+    return;
+  }
+
+  const preferences = loadPreferences();
+  if (!preferences) {
+    Logger.log("Failed to load preferences. Aborting tasks sync.");
+    return;
+  }
+
+  const tasksSpreadsheet = findTasksCalendarSpreadsheet(preferences);
+  if (!tasksSpreadsheet) {
+    Logger.log(`Tasks/Calendar spreadsheet "${TASKS_CALENDAR_SPREADSHEET_NAME}" not found. Aborting tasks sync.`);
+    return;
+  }
+
+  const allSheets = tasksSpreadsheet.getSheets();
+  const tasksSheet = tasksSpreadsheet.getSheetByName(TASKS_SHEET_TAB_NAME) ||
+                     allSheets.find(s => s.getName().trim().toLowerCase() === TASKS_SHEET_TAB_NAME.toLowerCase());
+  if (!tasksSheet) {
+    Logger.log(`Tab "${TASKS_SHEET_TAB_NAME}" not found in "${tasksSpreadsheet.getName()}". Aborting tasks sync.`);
+    return;
+  }
+
+  const taskData = tasksSheet.getDataRange().getValues();
+  if (!taskData || taskData.length === 0) {
+    Logger.log("Tasks sheet is empty (no header row). Aborting.");
+    return;
+  }
+
+  const headerRow = taskData[0].map(h => String(h || '').trim().toLowerCase());
+  const findColIdx = (names) => {
+    for (let i = 0; i < names.length; i++) {
+      const idx = headerRow.indexOf(names[i].toLowerCase());
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const colIdx = {
+    id: findColIdx(['id', 'task_id']),
+    account: findColIdx(['account']),
+    categoryId: findColIdx(['category_id', 'category', 'list_id', 'list', 'list_name']),
+    text: findColIdx(['text', 'title', 'task']),
+    note: findColIdx(['note', 'description', 'notes']),
+    url: findColIdx(['url', 'link']),
+    status: findColIdx(['status']),
+    isCancelled: findColIdx(['is_cancelled', 'cancelled']),
+    dateCreated: findColIdx(['date_created', 'created_at']),
+    dateCompleted: findColIdx(['date_completed', 'completed_at']),
+    dateCancelled: findColIdx(['date_cancelled', 'cancelled_at']),
+    compNote: findColIdx(['completion_note', 'comp_note']),
+    alarm: findColIdx(['alarm_datetime']),
+    assocNote: findColIdx(['associated_note_id'])
+  };
+
+  if (colIdx.text === -1) {
+    Logger.log("Tasks sheet is missing required 'text' (or 'title'/'task') column. Aborting.");
+    return;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const userAccount = preferences.yourGmailAddress ? String(preferences.yourGmailAddress).trim().toLowerCase() : '';
+  const syncState = loadTasksSyncMap();
+  const listSyncMap = syncState.lists;
+  const taskSyncMap = syncState.tasks;
+  let mapDirty = false;
+
+  // 1. Load app lists from Categories/Lists tab (if present) and distinct category_id values in Tasks
+  const categoriesContext = loadAppCategoriesContext(tasksSpreadsheet, allSheets, taskData, colIdx, userAccount);
+
+  // 2. Sync Lists two-way (create a Google Tasks list for each app list, ignoring "Reminders")
+  const listResolution = syncGoogleTaskListsTwoWay(
+    categoriesContext,
+    listSyncMap,
+    preferences,
+    tz
+  );
+  if (listResolution.mapDirty) {
+    mapDirty = true;
+  }
+
+  const eligibleGtaskLists = listResolution.eligibleGtaskLists;
+  if (eligibleGtaskLists.length === 0) {
+    Logger.log("No eligible Google Tasks lists found (excluding 'Reminders'). Aborting tasks sync.");
+    return;
+  }
+
+  const defaultGtaskList = eligibleGtaskLists[0];
+  const appListIdToGtaskListId = listResolution.appListIdToGtaskListId;
+  const gtaskListIdToAppListId = listResolution.gtaskListIdToAppListId;
+
+  // 3. Pre-fetch all tasks from each eligible Google Tasks list
+  const gtasksByListId = {};
+  const gtaskById = {};
+  for (let i = 0; i < eligibleGtaskLists.length; i++) {
+    const tl = eligibleGtaskLists[i];
+    const items = fetchAllTasksInList(tl.id);
+    gtasksByListId[tl.id] = items;
+    for (let j = 0; j < items.length; j++) {
+      gtaskById[items[j].id] = { task: items[j], taskListId: tl.id };
+    }
+  }
+
+  let createdInGtasks = 0;
+  let updatedInGtasks = 0;
+  let deletedInGtasks = 0;
+  let addedFromGtasks = 0;
+  let updatedFromGtasks = 0;
+  let cancelledFromGtasks = 0;
+  let skippedCount = 0;
+
+  const appRowByAppId = {};
+  const gtaskIdToAppId = {};
+  const pushedToGtasksAppIds = new Set();
+
+  // --- DIRECTION 1: App ("Tasks" sheet) -> Google Tasks ---
+  for (let r = 1; r < taskData.length; r++) {
+    const row = taskData[r];
+    const taskTitle = String(row[colIdx.text] || '').trim();
+    if (!taskTitle) continue;
+
+    if (colIdx.account !== -1 && userAccount) {
+      const rowAccount = String(row[colIdx.account] || '').trim().toLowerCase();
+      if (rowAccount && rowAccount !== userAccount) continue;
+    }
+
+    const rawId = colIdx.id !== -1 ? String(row[colIdx.id] || '').trim() : '';
+    const appTaskId = rawId || `task_row_${r}_${taskTitle}`;
+    const rawStatus = colIdx.status !== -1 ? String(row[colIdx.status] || 'open').trim().toLowerCase() : 'open';
+    const isCancelledFlag = colIdx.isCancelled !== -1 && (
+      row[colIdx.isCancelled] === true ||
+      String(row[colIdx.isCancelled]).trim().toLowerCase() === 'true' ||
+      row[colIdx.isCancelled] === 1
+    );
+    const isCancelled = rawStatus === 'cancelled' || isCancelledFlag;
+    const completedDate = colIdx.dateCompleted !== -1 ? parseSheetDate(row[colIdx.dateCompleted]) : null;
+    const isCompleted = rawStatus === 'completed' || Boolean(completedDate);
+
+    const rawCategory = colIdx.categoryId !== -1 ? String(row[colIdx.categoryId] || '').trim() : '';
+    const targetListId = (rawCategory && appListIdToGtaskListId[rawCategory])
+      ? appListIdToGtaskListId[rawCategory]
+      : defaultGtaskList.id;
+
+    const existingSync = taskSyncMap[appTaskId] || null;
+    appRowByAppId[appTaskId] = { rowNumber: r + 1, row: row };
+
+    if (isCancelled) {
+      if (existingSync && existingSync.gtaskId) {
+        const listId = existingSync.taskListId || targetListId;
+        if (gtaskById[existingSync.gtaskId]) {
+          try {
+            Tasks.Tasks.remove(listId, existingSync.gtaskId);
+            delete gtaskById[existingSync.gtaskId];
+            deletedInGtasks++;
+          } catch (delErr) {
+            Logger.log(`Note: Could not remove cancelled Google Task "${taskTitle}": ${delErr.toString()}`);
+          }
+        }
+        delete taskSyncMap[appTaskId];
+        mapDirty = true;
+      } else {
+        skippedCount++;
+      }
+      continue;
+    }
+
+    const note = colIdx.note !== -1 ? String(row[colIdx.note] || '').trim() : '';
+    const url = colIdx.url !== -1 ? String(row[colIdx.url] || '').trim() : '';
+    const assocNoteId = colIdx.assocNote !== -1 ? String(row[colIdx.assocNote] || '').trim() : '';
+    const compNote = colIdx.compNote !== -1 ? String(row[colIdx.compNote] || '').trim() : '';
+    const alarmDate = colIdx.alarm !== -1 ? parseSheetDate(row[colIdx.alarm]) : null;
+
+    const gtaskNotes = buildGoogleTaskNotes(note, url, assocNoteId, compNote);
+    const gtaskStatus = isCompleted ? 'completed' : 'needsAction';
+    const dueIso = alarmDate ? alarmDate.toISOString() : '';
+
+    const appHash = computeEventSyncHash({
+      title: taskTitle,
+      notes: gtaskNotes,
+      status: gtaskStatus,
+      due: dueIso,
+      listId: targetListId
+    });
+    const expectedGtaskHash = computeGtaskFieldsHash(taskTitle, gtaskNotes, gtaskStatus, dueIso, targetListId);
+
+    const gtaskEntry = (existingSync && existingSync.gtaskId) ? gtaskById[existingSync.gtaskId] : null;
+
+    // If previously synced, unchanged in App, and deleted in Google Tasks -> cancel in App
+    if (existingSync && existingSync.gtaskId && !gtaskEntry && existingSync.hash === appHash) {
+      if (colIdx.status !== -1) {
+        tasksSheet.getRange(r + 1, colIdx.status + 1).setValue('cancelled');
+      }
+      if (colIdx.isCancelled !== -1) {
+        tasksSheet.getRange(r + 1, colIdx.isCancelled + 1).setValue(true);
+      }
+      if (colIdx.dateCancelled !== -1) {
+        tasksSheet.getRange(r + 1, colIdx.dateCancelled + 1).setValue(Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss'));
+      }
+      delete taskSyncMap[appTaskId];
+      mapDirty = true;
+      cancelledFromGtasks++;
+      continue;
+    }
+
+    if (gtaskEntry) {
+      gtaskIdToAppId[gtaskEntry.task.id] = appTaskId;
+      if (existingSync && existingSync.hash === appHash) {
+        continue; // Unchanged in App; Direction 2 will check if Google Tasks changed
+      }
+    }
+
+    // Skip historical completed tasks that were never synced
+    if (!gtaskEntry && isCompleted) {
+      skippedCount++;
+      continue;
+    }
+
+    const taskResource = {
+      title: taskTitle,
+      notes: gtaskNotes,
+      status: gtaskStatus
+    };
+    if (dueIso) {
+      taskResource.due = dueIso;
+    }
+    if (isCompleted && completedDate) {
+      taskResource.completed = completedDate.toISOString();
+    }
+
+    try {
+      if (gtaskEntry) {
+        const oldListId = gtaskEntry.taskListId;
+        if (oldListId === targetListId) {
+          Tasks.Tasks.patch(taskResource, targetListId, gtaskEntry.task.id);
+          taskSyncMap[appTaskId] = {
+            gtaskId: gtaskEntry.task.id,
+            taskListId: targetListId,
+            hash: appHash,
+            gtaskHash: expectedGtaskHash
+          };
+          gtaskIdToAppId[gtaskEntry.task.id] = appTaskId;
+          pushedToGtasksAppIds.add(appTaskId);
+          mapDirty = true;
+          updatedInGtasks++;
+        } else {
+          // Task moved to a different list in the App: remove from old list and insert into target list
+          try {
+            Tasks.Tasks.remove(oldListId, gtaskEntry.task.id);
+          } catch (remErr) {
+            Logger.log(`Note: Could not remove task "${taskTitle}" from previous list: ${remErr.toString()}`);
+          }
+          const moved = Tasks.Tasks.insert(taskResource, targetListId);
+          if (moved && moved.id) {
+            delete gtaskIdToAppId[gtaskEntry.task.id];
+            taskSyncMap[appTaskId] = {
+              gtaskId: moved.id,
+              taskListId: targetListId,
+              hash: appHash,
+              gtaskHash: expectedGtaskHash
+            };
+            gtaskIdToAppId[moved.id] = appTaskId;
+            pushedToGtasksAppIds.add(appTaskId);
+            mapDirty = true;
+            updatedInGtasks++;
+          }
+        }
+      } else {
+        const inserted = Tasks.Tasks.insert(taskResource, targetListId);
+        if (inserted && inserted.id) {
+          taskSyncMap[appTaskId] = {
+            gtaskId: inserted.id,
+            taskListId: targetListId,
+            hash: appHash,
+            gtaskHash: expectedGtaskHash
+          };
+          gtaskIdToAppId[inserted.id] = appTaskId;
+          pushedToGtasksAppIds.add(appTaskId);
+          mapDirty = true;
+          createdInGtasks++;
+        }
+      }
+    } catch (syncErr) {
+      Logger.log(`ERROR syncing task "${taskTitle}" (ID: ${appTaskId}) to Google Tasks: ${syncErr.toString()}`);
+    }
+  }
+
+  // --- DIRECTION 2: Google Tasks -> App ("Tasks" sheet) ---
+  const now = new Date();
+  for (let i = 0; i < eligibleGtaskLists.length; i++) {
+    const tl = eligibleGtaskLists[i];
+    const items = gtasksByListId[tl.id] || [];
+    const appCategoryId = gtaskListIdToAppListId[tl.id] || tl.title;
+
+    for (let j = 0; j < items.length; j++) {
+      const gtask = items[j];
+      if (!gtask || gtask.deleted) continue;
+
+      const gtaskTitle = String(gtask.title || '').trim();
+      if (!gtaskTitle) continue;
+
+      const gtaskNotes = String(gtask.notes || '').trim();
+      const gtaskStatus = String(gtask.status || 'needsAction').trim();
+      const gtaskDue = gtask.due ? String(gtask.due).trim() : '';
+      const currentGtaskHash = computeGtaskFieldsHash(gtaskTitle, gtaskNotes, gtaskStatus, gtaskDue, tl.id);
+
+      const mappedAppId = gtaskIdToAppId[gtask.id] || null;
+      if (mappedAppId && appRowByAppId[mappedAppId]) {
+        if (pushedToGtasksAppIds.has(mappedAppId)) continue;
+
+        const existingSync = taskSyncMap[mappedAppId];
+        if (existingSync && existingSync.gtaskHash === currentGtaskHash) {
+          continue;
+        }
+
+        const rowInfo = appRowByAppId[mappedAppId];
+        const rowNum = rowInfo.rowNumber;
+        const cleanNote = stripGoogleTaskNoteMetadata(gtaskNotes);
+        const isDone = gtaskStatus === 'completed';
+        const appStatus = isDone ? 'completed' : 'open';
+        const completedTs = (isDone && gtask.completed) ? parseSheetDate(gtask.completed) : null;
+        const dueDateObj = gtaskDue ? parseSheetDate(gtaskDue) : null;
+
+        if (colIdx.text !== -1) tasksSheet.getRange(rowNum, colIdx.text + 1).setValue(gtaskTitle);
+        if (colIdx.note !== -1) tasksSheet.getRange(rowNum, colIdx.note + 1).setValue(cleanNote);
+        if (colIdx.status !== -1) tasksSheet.getRange(rowNum, colIdx.status + 1).setValue(appStatus);
+        if (colIdx.categoryId !== -1 && appCategoryId) tasksSheet.getRange(rowNum, colIdx.categoryId + 1).setValue(appCategoryId);
+        if (colIdx.dateCompleted !== -1) {
+          tasksSheet.getRange(rowNum, colIdx.dateCompleted + 1).setValue(
+            isDone ? Utilities.formatDate(completedTs || now, tz, 'yyyy-MM-dd HH:mm:ss') : ''
+          );
+        }
+        if (colIdx.alarm !== -1 && dueDateObj) {
+          tasksSheet.getRange(rowNum, colIdx.alarm + 1).setValue(Utilities.formatDate(dueDateObj, tz, 'yyyy-MM-dd HH:mm'));
+        }
+
+        const row = rowInfo.row;
+        const url = colIdx.url !== -1 ? String(row[colIdx.url] || '').trim() : '';
+        const assocNoteId = colIdx.assocNote !== -1 ? String(row[colIdx.assocNote] || '').trim() : '';
+        const compNote = colIdx.compNote !== -1 ? String(row[colIdx.compNote] || '').trim() : '';
+        const rebuiltNotes = buildGoogleTaskNotes(cleanNote, url, assocNoteId, compNote);
+        const existingAlarm = colIdx.alarm !== -1 ? parseSheetDate(row[colIdx.alarm]) : null;
+        const effectiveDueIso = dueDateObj ? dueDateObj.toISOString() : (existingAlarm ? existingAlarm.toISOString() : '');
+
+        const updatedAppHash = computeEventSyncHash({
+          title: gtaskTitle,
+          notes: rebuiltNotes,
+          status: gtaskStatus,
+          due: effectiveDueIso,
+          listId: tl.id
+        });
+
+        taskSyncMap[mappedAppId] = {
+          gtaskId: gtask.id,
+          taskListId: tl.id,
+          hash: updatedAppHash,
+          gtaskHash: currentGtaskHash
+        };
+        mapDirty = true;
+        updatedFromGtasks++;
+        continue;
+      }
+
+      // New task from Google Tasks: skip old completed tasks
+      if (gtaskStatus === 'completed') continue;
+
+      const newAppId = 'gtask_' + Utilities.getUuid().replace(/-/g, '').substring(0, 16);
+      const newRow = new Array(headerRow.length).fill('');
+      const dueDateObj = gtaskDue ? parseSheetDate(gtaskDue) : null;
+
+      if (colIdx.id !== -1) newRow[colIdx.id] = newAppId;
+      if (colIdx.account !== -1) newRow[colIdx.account] = preferences.yourGmailAddress || '';
+      if (colIdx.categoryId !== -1) newRow[colIdx.categoryId] = appCategoryId;
+      if (colIdx.text !== -1) newRow[colIdx.text] = gtaskTitle;
+      if (colIdx.note !== -1) newRow[colIdx.note] = gtaskNotes;
+      if (colIdx.status !== -1) newRow[colIdx.status] = 'open';
+      if (colIdx.dateCreated !== -1) newRow[colIdx.dateCreated] = Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm:ss');
+      if (colIdx.alarm !== -1 && dueDateObj) newRow[colIdx.alarm] = Utilities.formatDate(dueDateObj, tz, 'yyyy-MM-dd HH:mm');
+
+      tasksSheet.appendRow(newRow);
+
+      const newAppHash = computeEventSyncHash({
+        title: gtaskTitle,
+        notes: gtaskNotes,
+        status: 'needsAction',
+        due: dueDateObj ? dueDateObj.toISOString() : '',
+        listId: tl.id
+      });
+
+      taskSyncMap[newAppId] = {
+        gtaskId: gtask.id,
+        taskListId: tl.id,
+        hash: newAppHash,
+        gtaskHash: currentGtaskHash
+      };
+      gtaskIdToAppId[gtask.id] = newAppId;
+      mapDirty = true;
+      addedFromGtasks++;
+    }
+  }
+
+  if (mapDirty) {
+    saveTasksSyncMap(syncState);
+  }
+
+  Logger.log(
+    `triggered_synctasks completed. ` +
+    `App->GTasks [Created: ${createdInGtasks}, Updated: ${updatedInGtasks}, Deleted: ${deletedInGtasks}], ` +
+    `GTasks->App [Added: ${addedFromGtasks}, Updated: ${updatedFromGtasks}, Cancelled: ${cancelledFromGtasks}], ` +
+    `Skipped: ${skippedCount}.`
+  );
+}
+
+
+/**
+ * Loads app task lists from the Categories/Lists tab (if present) and distinct category_id values in Tasks.
+ */
+function loadAppCategoriesContext(tasksSpreadsheet, allSheets, taskData, colIdx, userAccount) {
+  let catSheet = null;
+  for (let i = 0; i < CATEGORIES_SHEET_TAB_NAMES.length && !catSheet; i++) {
+    const name = CATEGORIES_SHEET_TAB_NAMES[i];
+    catSheet = tasksSpreadsheet.getSheetByName(name) ||
+               allSheets.find(s => s.getName().trim().toLowerCase() === name.toLowerCase());
+  }
+
+  const appListsById = {};
+  let catHeaderRow = [];
+  let catColIdx = { id: -1, account: -1, name: -1, createdAt: -1 };
+
+  if (catSheet) {
+    const catData = catSheet.getDataRange().getValues();
+    if (catData && catData.length > 0) {
+      catHeaderRow = catData[0].map(h => String(h || '').trim().toLowerCase());
+      const findCatCol = (names) => {
+        for (let i = 0; i < names.length; i++) {
+          const idx = catHeaderRow.indexOf(names[i].toLowerCase());
+          if (idx !== -1) return idx;
+        }
+        return -1;
+      };
+      catColIdx = {
+        id: findCatCol(['id', 'category_id', 'list_id']),
+        account: findCatCol(['account']),
+        name: findCatCol(['name', 'title', 'list_name', 'category']),
+        createdAt: findCatCol(['created_at', 'date_created'])
+      };
+
+      for (let r = 1; r < catData.length; r++) {
+        const row = catData[r];
+        const listName = catColIdx.name !== -1 ? String(row[catColIdx.name] || '').trim() : '';
+        const listId = catColIdx.id !== -1 ? String(row[catColIdx.id] || '').trim() : listName;
+        if (!listId && !listName) continue;
+
+        if (catColIdx.account !== -1 && userAccount) {
+          const rowAcc = String(row[catColIdx.account] || '').trim().toLowerCase();
+          if (rowAcc && rowAcc !== userAccount) continue;
+        }
+
+        const effectiveId = listId || listName;
+        const effectiveName = listName || defaultCategoryDisplayName(effectiveId);
+        if (effectiveName.toLowerCase() === 'reminders') continue;
+
+        appListsById[effectiveId] = { id: effectiveId, name: effectiveName };
+      }
+    }
+  }
+
+  // Also include any category_id values referenced by Tasks rows
+  if (colIdx.categoryId !== -1) {
+    for (let r = 1; r < taskData.length; r++) {
+      const rawCat = String(taskData[r][colIdx.categoryId] || '').trim();
+      if (!rawCat) continue;
+      if (!appListsById[rawCat]) {
+        const displayName = defaultCategoryDisplayName(rawCat);
+        if (displayName.toLowerCase() !== 'reminders') {
+          appListsById[rawCat] = { id: rawCat, name: displayName };
+        }
+      }
+    }
+  }
+
+  return {
+    catSheet: catSheet,
+    catHeaderRow: catHeaderRow,
+    catColIdx: catColIdx,
+    appListsById: appListsById
+  };
+}
+
+
+/**
+ * Maps built-in CapIt category IDs to display names.
+ */
+function defaultCategoryDisplayName(categoryId) {
+  const lower = String(categoryId || '').trim().toLowerCase();
+  if (lower === 'today') return "Today's Tasks";
+  if (lower === 'pending') return "Pending";
+  return String(categoryId || '').trim();
+}
+
+
+/**
+ * Ensures every app list has a Google Tasks list (ignoring "Reminders") and maps
+ * any additional Google Tasks lists back into the app.
+ */
+function syncGoogleTaskListsTwoWay(categoriesContext, listSyncMap, preferences, tz) {
+  let mapDirty = false;
+  const appListIdToGtaskListId = {};
+  const gtaskListIdToAppListId = {};
+
+  let listsResponse = Tasks.Tasklists.list({ maxResults: 100 });
+  let rawItems = (listsResponse && listsResponse.items) ? listsResponse.items : [];
+  let eligibleGtaskLists = rawItems.filter(tl => String(tl.title || '').trim().toLowerCase() !== 'reminders');
+
+  const gtaskListById = {};
+  const gtaskListByLowerTitle = {};
+  eligibleGtaskLists.forEach(tl => {
+    gtaskListById[tl.id] = tl;
+    gtaskListByLowerTitle[String(tl.title || '').trim().toLowerCase()] = tl;
+  });
+
+  // App lists -> Google Tasks lists
+  const appListIds = Object.keys(categoriesContext.appListsById);
+  for (let i = 0; i < appListIds.length; i++) {
+    const appList = categoriesContext.appListsById[appListIds[i]];
+    const lowerName = appList.name.trim().toLowerCase();
+    if (!lowerName || lowerName === 'reminders') continue;
+
+    let matchedTl = null;
+    const existingListSync = listSyncMap[appList.id];
+    if (existingListSync && existingListSync.gtaskListId && gtaskListById[existingListSync.gtaskListId]) {
+      matchedTl = gtaskListById[existingListSync.gtaskListId];
+    } else if (gtaskListByLowerTitle[lowerName]) {
+      matchedTl = gtaskListByLowerTitle[lowerName];
+    }
+
+    if (!matchedTl) {
+      try {
+        matchedTl = Tasks.Tasklists.insert({ title: appList.name });
+        if (matchedTl && matchedTl.id) {
+          eligibleGtaskLists.push(matchedTl);
+          gtaskListById[matchedTl.id] = matchedTl;
+          gtaskListByLowerTitle[lowerName] = matchedTl;
+          Logger.log(`Created Google Tasks list "${appList.name}" for app list "${appList.id}".`);
+        }
+      } catch (createListErr) {
+        Logger.log(`Error creating Google Tasks list "${appList.name}": ${createListErr.toString()}`);
+      }
+    }
+
+    if (matchedTl && matchedTl.id) {
+      appListIdToGtaskListId[appList.id] = matchedTl.id;
+      gtaskListIdToAppListId[matchedTl.id] = appList.id;
+      if (!existingListSync || existingListSync.gtaskListId !== matchedTl.id || existingListSync.name !== appList.name) {
+        listSyncMap[appList.id] = { gtaskListId: matchedTl.id, name: appList.name };
+        mapDirty = true;
+      }
+    }
+  }
+
+  // Google Tasks lists -> App lists (two-way)
+  for (let i = 0; i < eligibleGtaskLists.length; i++) {
+    const tl = eligibleGtaskLists[i];
+    if (gtaskListIdToAppListId[tl.id]) continue;
+
+    const tlTitle = String(tl.title || '').trim();
+    if (!tlTitle || tlTitle.toLowerCase() === 'reminders') continue;
+
+    const newAppListId = 'cat_' + tl.id;
+    gtaskListIdToAppListId[tl.id] = newAppListId;
+    appListIdToGtaskListId[newAppListId] = tl.id;
+    listSyncMap[newAppListId] = { gtaskListId: tl.id, name: tlTitle };
+    mapDirty = true;
+
+    if (categoriesContext.catSheet && categoriesContext.catHeaderRow.length > 0) {
+      const catRow = new Array(categoriesContext.catHeaderRow.length).fill('');
+      const cIdx = categoriesContext.catColIdx;
+      if (cIdx.id !== -1) catRow[cIdx.id] = newAppListId;
+      if (cIdx.account !== -1) catRow[cIdx.account] = preferences.yourGmailAddress || '';
+      if (cIdx.name !== -1) catRow[cIdx.name] = tlTitle;
+      if (cIdx.createdAt !== -1) catRow[cIdx.createdAt] = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+      categoriesContext.catSheet.appendRow(catRow);
+    }
+  }
+
+  return {
+    eligibleGtaskLists: eligibleGtaskLists,
+    appListIdToGtaskListId: appListIdToGtaskListId,
+    gtaskListIdToAppListId: gtaskListIdToAppListId,
+    mapDirty: mapDirty
+  };
+}
+
+
+/**
+ * Fetches all tasks in a Google Tasks list (paginated).
+ */
+function fetchAllTasksInList(taskListId) {
+  const results = [];
+  let pageToken = null;
+  try {
+    do {
+      const params = { showCompleted: true, showHidden: true, maxResults: 100 };
+      if (pageToken) params.pageToken = pageToken;
+      const resp = Tasks.Tasks.list(taskListId, params);
+      if (resp && resp.items) {
+        for (let i = 0; i < resp.items.length; i++) {
+          results.push(resp.items[i]);
+        }
+      }
+      pageToken = resp ? resp.nextPageToken : null;
+    } while (pageToken);
+  } catch (e) {
+    Logger.log(`Error fetching tasks for Google Tasks list "${taskListId}": ${e.toString()}`);
+  }
+  return results;
+}
+
+
+/**
+ * Formats task metadata into a Google Tasks notes string.
+ */
+function buildGoogleTaskNotes(note, url, assocNoteId, compNote) {
+  const parts = [];
+  if (note) parts.push(note);
+  if (url) parts.push(`URL: ${url}`);
+  if (assocNoteId) parts.push(`Associated Note: https://docs.google.com/document/d/${assocNoteId}`);
+  if (compNote) parts.push(`Completion Note: ${compNote}`);
+  return parts.join('\n\n');
+}
+
+
+/**
+ * Strips auto-appended URL/Associated Note/Completion Note lines from Google Tasks notes.
+ */
+function stripGoogleTaskNoteMetadata(notes) {
+  if (!notes) return '';
+  return notes
+    .split(/\n\n/)
+    .filter(part => !/^(URL|Associated Note|Completion Note):\s/.test(part.trim()))
+    .join('\n\n')
+    .trim();
+}
+
+
+/**
+ * Computes a hash of the core Google Tasks fields for two-way change detection.
+ */
+function computeGtaskFieldsHash(title, notes, status, due, taskListId) {
+  return computeEventSyncHash({
+    title: title,
+    notes: notes,
+    status: status,
+    due: due,
+    listId: taskListId
+  });
+}
+
+
+/**
+ * Loads { lists: {}, tasks: {} } sync state from Script Properties.
+ */
+function loadTasksSyncMap() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(TASKS_SYNC_MAP_PROPERTY);
+    if (!raw) return { lists: {}, tasks: {} };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.lists && parsed.tasks) {
+      return parsed;
+    }
+    return { lists: {}, tasks: parsed || {} };
+  } catch (e) {
+    Logger.log(`Error loading tasks sync map: ${e.toString()}`);
+    return { lists: {}, tasks: {} };
+  }
+}
+
+
+/**
+ * Persists { lists: {}, tasks: {} } sync state to Script Properties.
+ */
+function saveTasksSyncMap(syncState) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(TASKS_SYNC_MAP_PROPERTY, JSON.stringify(syncState));
+  } catch (e) {
+    Logger.log(`Error saving tasks sync map: ${e.toString()}`);
   }
 }
