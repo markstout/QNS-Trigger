@@ -28,6 +28,7 @@ const COMPLETED_ARCHIVE_SPREADSHEET_NAME = 'Completed Tasks and Events';
 const TASKS_SHEET_TAB_NAME = 'Tasks';
 const CALENDAR_EVENTS_SHEET_TAB_NAME = 'Calendar Events';
 const CONTACTS_SHEET_TAB_NAME = 'Contacts';
+const LOG_FILES_SHEET_TAB_NAME = 'Log Files';
 
 
 /**
@@ -382,6 +383,29 @@ function setupTriggers() {
       .nearMinute(0)
       .create();
     Logger.log(`Successfully created daily 3 AM to 4 AM trigger for triggered_backupSetupFiles (without error notifications).`);
+    createdCount++;
+  }
+
+
+  try {
+    ScriptApp.newTrigger('triggered_todays_plan')
+      .timeBased()
+      .everyDays(1)
+      .atHour(5)
+      .nearMinute(0)
+      .withFailureNotificationFrequency(ScriptApp.FailureNotificationFrequency.HOURLY)
+      .create();
+    Logger.log(`Successfully created daily 5 AM trigger for triggered_todays_plan with hourly error notifications.`);
+    createdCount++;
+  } catch (e) {
+    Logger.log(`Warning: Could not set failure notification frequency for triggered_todays_plan. Error: ${e.message}. Creating trigger without notification setting.`);
+    ScriptApp.newTrigger('triggered_todays_plan')
+      .timeBased()
+      .everyDays(1)
+      .atHour(5)
+      .nearMinute(0)
+      .create();
+    Logger.log(`Successfully created daily 5 AM trigger for triggered_todays_plan (without error notifications).`);
     createdCount++;
   }
   
@@ -1473,32 +1497,22 @@ function triggered_makeTagIndex() {
 
 /**
  * Trigger wrapper for Daily Report.
- * Determines the target date based on current time (before 6 AM = yesterday, else today).
+ * Runs around 3 AM and always reports on the previous day (yesterday).
  */
 function triggered_dailyReport() {
   const now = new Date();
-  const currentHour = now.getHours();
-  let targetDate = new Date(now);
+  const targetDate = new Date(now);
+  targetDate.setDate(now.getDate() - 1);
 
-
-  // If before 6 AM, Set target to Yesterday
-  if (currentHour < 6) {
-    targetDate.setDate(now.getDate() - 1);
-  }
-  // Otherwise, target remains Today
-
-
-  // Set start to 00:00:00
+  // Set start to 00:00:00.000 of previous day
   targetDate.setHours(0, 0, 0, 0);
   const startDateTime = new Date(targetDate);
 
-
-  // Set end to 23:59:59
+  // Set end to 23:59:59.999 of previous day
   targetDate.setHours(23, 59, 59, 999);
   const endDateTime = new Date(targetDate);
 
-
-  Logger.log(`Running Daily Report for date: ${startDateTime.toLocaleDateString()} (Window: ${startDateTime.toLocaleString()} - ${endDateTime.toLocaleString()})`);
+  Logger.log(`Running Daily Report for previous day: ${startDateTime.toLocaleDateString()} (Window: ${startDateTime.toLocaleString()} - ${endDateTime.toLocaleString()})`);
   
   createDailyReport(startDateTime, endDateTime);
   
@@ -1587,18 +1601,20 @@ function triggered_backupSetupFiles() {
  * Time [HH:mm] is plain text and not part of the clickable link.
  */
 function createDailyReport(startDateTime, endDateTime) {
-  // Default to Today if no arguments provided (e.g. manual run)
+  // Default to Previous Day (yesterday) if no arguments provided
   if (!startDateTime || !endDateTime) {
     const now = new Date();
-    startDateTime = new Date(now);
+    const targetDate = new Date(now);
+    targetDate.setDate(now.getDate() - 1);
+    startDateTime = new Date(targetDate);
     startDateTime.setHours(0, 0, 0, 0);
-    endDateTime = new Date(now);
+    endDateTime = new Date(targetDate);
     endDateTime.setHours(23, 59, 59, 999);
-    Logger.log("Manual execution detected. Defaulting to Today: " + startDateTime.toLocaleDateString());
+    Logger.log("Manual execution detected. Defaulting to Previous Day: " + startDateTime.toLocaleDateString());
   }
 
-
-  const startTime = new Date(); 
+  const startTime = new Date();
+  const tz = Session.getScriptTimeZone();
   
   const preferences = loadPreferences();
   if (!preferences || !preferences.notesFolder) {
@@ -1617,39 +1633,82 @@ function createDailyReport(startDateTime, endDateTime) {
   }
   const notesFolder = folders.next();
   
-  // Daily Reports sub-folder
-  const reportFolderName = preferences.dailyReports || "Daily Reports";
-  const reportFolder = getOrCreateFolder(notesFolder, reportFolderName);
+  // Daily Reports sub-folder (supports either folder ID or folder name in preferences.dailyReports)
+  let reportFolder = null;
+  if (preferences.dailyReports) {
+    try {
+      const candidate = DriveApp.getFolderById(preferences.dailyReports);
+      if (candidate && !candidate.isTrashed()) {
+        reportFolder = candidate;
+      }
+    } catch (e) {
+      // Not a folder ID; treat as folder name below
+    }
+  }
+  if (!reportFolder) {
+    const reportFolderName = preferences.dailyReports || "Daily Reports";
+    reportFolder = getOrCreateFolder(notesFolder, reportFolderName);
+  }
   
-  const yyyy = startDateTime.getFullYear();
-  const mm = String(startDateTime.getMonth() + 1).padStart(2, '0');
-  const dd = String(startDateTime.getDate()).padStart(2, '0');
-  const dateString = `${yyyy}-${mm}-${dd}`;
+  const dateString = Utilities.formatDate(startDateTime, tz, "yyyy-MM-dd");
   const docTitle = `Daily Chronicle - ${dateString}`;
   
-  const startStr = `${yyyy}-${mm}-${dd}T00:00:00Z`;
-  const endStr = `${yyyy}-${mm}-${dd}T23:59:59Z`;
+  const startStr = startDateTime.toISOString();
+  const endStr = endDateTime.toISOString();
   
-  // Dedicated collections for report sections
+  // Dedicated collections for all 8 aligned report sections
   const tasksCompleted = [];
-  const eventsCompleted = [];
-  const filesCreated = [];
   const tasksCreated = [];
+  const eventsCompleted = [];
   const eventsCreated = [];
+  const logEvents = [];
+  const filesCreated = [];
   const contactsCreatedOrUpdated = [];
 
   // Master chronological timeline
   const chronologicalEvents = [];
   const allTasks = [];
   
-  // Resolve Log folder
-  const logFolderName = preferences.logFolder || "Logs";
-  const logFolders = DriveApp.getFoldersByName(logFolderName);
+  // Resolve Log folder (supports folder ID or folder name, case-insensitive preference keys)
   let logFolderId = null;
-  if (logFolders.hasNext()) {
-    logFolderId = logFolders.next().getId();
+  const rawLogFolderPref = preferences.logFolder || preferences.logfolder || preferences.logsFolder || preferences.logsfolder || "";
+  if (rawLogFolderPref) {
+    try {
+      const candidateLogFolder = DriveApp.getFolderById(rawLogFolderPref);
+      if (candidateLogFolder && !candidateLogFolder.isTrashed()) {
+        logFolderId = candidateLogFolder.getId();
+      }
+    } catch (e) {
+      // Not an ID; fallback to name lookup
+    }
+  }
+  if (!logFolderId) {
+    const logFolderName = rawLogFolderPref || "Logs";
+    let logFolders = notesFolder.getFoldersByName(logFolderName);
+    if (!logFolders.hasNext()) {
+      logFolders = DriveApp.getFoldersByName(logFolderName);
+    }
+    if (!logFolders.hasNext() && logFolderName !== "Logs") {
+      logFolders = notesFolder.getFoldersByName("Logs");
+    }
+    if (!logFolders.hasNext() && logFolderName !== "Logs") {
+      logFolders = DriveApp.getFoldersByName("Logs");
+    }
+    if (logFolders.hasNext()) {
+      logFolderId = logFolders.next().getId();
+    }
   }
   
+  // Keep CapIt-Configuration -> "Log Files" tab synced with all log spreadsheet IDs
+  // so drive.file-scoped clients (Capit-Desktop, Grabit) can read every log sheet via Sheets API.
+  if (logFolderId) {
+    try {
+      syncLogFilesIndex(logFolderId);
+    } catch (syncLogErr) {
+      Logger.log(`Notice: syncLogFilesIndex failed during Daily Report: ${syncLogErr.toString()}`);
+    }
+  }
+
   const systemNames = ["TasksAndLists", "TasksAndLists.json", "Calendar Events", "Calendar Events.json", "Preferences", "Preferences.json", "LogCategories", "LogCategories.json", TASKS_CALENDAR_SPREADSHEET_NAME, COMPLETED_ARCHIVE_SPREADSHEET_NAME];
   
   // --- STEP 3 & STEP 4: Tasks and Lists & Calendar Parsing from Google Sheets ---
@@ -1698,6 +1757,7 @@ function createDailyReport(startDateTime, endDateTime) {
       };
 
       // A. Load Tasks from "Tasks" tab
+      let categoriesContext = null;
       const allSheets = tasksSpreadsheet.getSheets();
       const tasksSheet = tasksSpreadsheet.getSheetByName(TASKS_SHEET_TAB_NAME) ||
                          allSheets.find(s => s.getName().trim().toLowerCase() === TASKS_SHEET_TAB_NAME.toLowerCase());
@@ -1708,16 +1768,30 @@ function createDailyReport(startDateTime, endDateTime) {
 
           const idIdx = findColIdx(headerRow, ['id']);
           const textIdx = findColIdx(headerRow, ['text', 'title', 'task']);
+          const categoryIdIdx = findColIdx(headerRow, ['category_id', 'category', 'list_id', 'list', 'list_name']);
           const compNoteIdx = findColIdx(headerRow, ['completion_note', 'comp_note']);
           const noteIdx = findColIdx(headerRow, ['note']);
           const dcIdx = findColIdx(headerRow, ['date_created', 'created_at']);
           const dcompIdx = findColIdx(headerRow, ['date_completed', 'completed_at']);
           const dpIdx = findColIdx(headerRow, ['date_pending']);
 
+          categoriesContext = loadAppCategoriesContext(
+            tasksSpreadsheet,
+            allSheets,
+            taskData,
+            { categoryId: categoryIdIdx },
+            null
+          );
+
           for (let r = 1; r < taskData.length; r++) {
             const row = taskData[r];
             const tId = idIdx !== -1 ? String(row[idIdx] || '') : '';
             const tText = textIdx !== -1 ? String(row[textIdx] || '').trim() : '';
+            const rawCatId = categoryIdIdx !== -1 ? String(row[categoryIdIdx] || '').trim() : '';
+            const tListName = rawCatId
+              ? ((categoriesContext && categoriesContext.appListsById[rawCatId] && categoriesContext.appListsById[rawCatId].name) || defaultCategoryDisplayName(rawCatId))
+              : '';
+            const listTaskText = tListName ? `${tListName}: ${tText}` : tText;
             const tNote = compNoteIdx !== -1 && row[compNoteIdx] ? String(row[compNoteIdx]) : (noteIdx !== -1 ? String(row[noteIdx] || '') : '');
 
             if (!tText && !tId) continue;
@@ -1725,7 +1799,8 @@ function createDailyReport(startDateTime, endDateTime) {
             // 1. Populate allTasks for Step 5 deep scan
             allTasks.push({
               id: tId,
-              text: tText
+              text: tText,
+              listName: tListName
             });
 
             // 2. Check activity within date range
@@ -1737,30 +1812,32 @@ function createDailyReport(startDateTime, endDateTime) {
               tasksCreated.push({
                 timestamp: dc,
                 title: tText,
-                text: tText
+                listName: tListName,
+                text: listTaskText
               });
               chronologicalEvents.push({
                 timestamp: dc,
-                text: `Task Created: ${tText}`
+                text: `[Task Created] ${listTaskText}`
               });
             }
             if (dcomp && dcomp >= startDateTime && dcomp <= endDateTime) {
-              const noteSuffix = tNote.trim() ? ` - Note: ${tNote.trim()}` : '';
+              const noteSuffix = tNote.trim() ? ` — Note: ${tNote.trim()}` : '';
               tasksCompleted.push({
                 timestamp: dcomp,
                 title: tText,
+                listName: tListName,
                 note: tNote.trim(),
-                text: `${tText}${noteSuffix}`
+                text: `${listTaskText}${noteSuffix}`
               });
               chronologicalEvents.push({
                 timestamp: dcomp,
-                text: `Task Completed: ${tText}${noteSuffix}`
+                text: `[Task Accomplished] ${listTaskText}${noteSuffix}`
               });
             }
             if (dp && dp >= startDateTime && dp <= endDateTime) {
               chronologicalEvents.push({
                 timestamp: dp,
-                text: `Task Moved to Pending: ${tText}`
+                text: `[Task Pending] ${listTaskText}`
               });
             }
           }
@@ -1779,10 +1856,14 @@ function createDailyReport(startDateTime, endDateTime) {
           const headerRow = calData[0].map(h => String(h || '').trim().toLowerCase());
 
           const titleIdx = findColIdx(headerRow, ['title', 'event_title', 'name']);
+          const dateIdx = findColIdx(headerRow, ['date', 'event_date']);
+          const timeIdx = findColIdx(headerRow, ['time', 'event_time']);
           const compNoteIdx = findColIdx(headerRow, ['completion_note', 'comp_note']);
           const noteIdx = findColIdx(headerRow, ['note']);
           const cCreIdx = findColIdx(headerRow, ['created_at', 'date_created']);
           const cCompIdx = findColIdx(headerRow, ['completed_at', 'date_completed']);
+          const cCompletedFlagIdx = findColIdx(headerRow, ['completed']);
+          const cStatusIdx = findColIdx(headerRow, ['status']);
           const cCancIdx = findColIdx(headerRow, ['cancelled_at', 'date_cancelled']);
 
           let calCount = 0;
@@ -1790,25 +1871,50 @@ function createDailyReport(startDateTime, endDateTime) {
             const row = calData[r];
             const cTitle = titleIdx !== -1 ? String(row[titleIdx] || '').trim() : 'Unnamed Event';
             const cNote = compNoteIdx !== -1 && row[compNoteIdx] ? String(row[compNoteIdx]) : (noteIdx !== -1 ? String(row[noteIdx] || '') : '');
+            let schedDate = '';
+            if (dateIdx !== -1 && row[dateIdx]) {
+              schedDate = row[dateIdx] instanceof Date
+                ? Utilities.formatDate(row[dateIdx], tz, "yyyy-MM-dd")
+                : String(row[dateIdx]).trim();
+            }
+            let schedTime = '';
+            if (timeIdx !== -1 && row[timeIdx]) {
+              schedTime = row[timeIdx] instanceof Date
+                ? Utilities.formatDate(row[timeIdx], tz, "HH:mm")
+                : String(row[timeIdx]).trim();
+            }
+            const schedStr = `${schedDate} ${schedTime}`.trim();
+            const schedSuffix = schedStr ? ` (Scheduled: ${schedStr})` : '';
 
             const cCre = cCreIdx !== -1 ? parseSheetDate(row[cCreIdx]) : null;
-            const cComp = cCompIdx !== -1 ? parseSheetDate(row[cCompIdx]) : null;
+            let cComp = cCompIdx !== -1 ? parseSheetDate(row[cCompIdx]) : null;
             const cCanc = cCancIdx !== -1 ? parseSheetDate(row[cCancIdx]) : null;
+
+            // Fallback: if completed flag/status is set without completed_at, use scheduled date/time if it falls on the target day
+            if (!cComp && schedDate === dateString) {
+              const rawFlag = cCompletedFlagIdx !== -1 ? row[cCompletedFlagIdx] : false;
+              const rawStatus = cStatusIdx !== -1 ? String(row[cStatusIdx] || '').trim().toLowerCase() : '';
+              const isCompletedFlag = rawFlag === true || String(rawFlag).trim().toLowerCase() === 'true' || rawStatus === 'completed';
+              if (isCompletedFlag) {
+                cComp = parseSheetDate(schedTime ? `${schedDate} ${schedTime}` : schedDate) || new Date(startDateTime);
+              }
+            }
 
             if (cCre && cCre >= startDateTime && cCre <= endDateTime) {
               eventsCreated.push({
                 timestamp: cCre,
                 title: cTitle,
-                text: cTitle
+                scheduled: schedStr,
+                text: `${cTitle}${schedSuffix}`
               });
               chronologicalEvents.push({
                 timestamp: cCre,
-                text: `Calendar Event Created: ${cTitle}`
+                text: `[Event Created] ${cTitle}${schedSuffix}`
               });
               calCount++;
             }
             if (cComp && cComp >= startDateTime && cComp <= endDateTime) {
-              const noteSuffix = cNote.trim() ? ` - Note: ${cNote.trim()}` : '';
+              const noteSuffix = cNote.trim() ? ` — Note: ${cNote.trim()}` : '';
               eventsCompleted.push({
                 timestamp: cComp,
                 title: cTitle,
@@ -1817,14 +1923,14 @@ function createDailyReport(startDateTime, endDateTime) {
               });
               chronologicalEvents.push({
                 timestamp: cComp,
-                text: `Calendar Event Completed: ${cTitle}${noteSuffix}`
+                text: `[Event Completed] ${cTitle}${noteSuffix}`
               });
               calCount++;
             }
             if (cCanc && cCanc >= startDateTime && cCanc <= endDateTime) {
               chronologicalEvents.push({
                 timestamp: cCanc,
-                text: `Calendar Event Cancelled: ${cTitle}`
+                text: `[Event Cancelled] ${cTitle}`
               });
               calCount++;
             }
@@ -1856,6 +1962,9 @@ function createDailyReport(startDateTime, endDateTime) {
           if (arcSheet) {
             const arcData = arcSheet.getDataRange().getValues();
             if (arcData && arcData.length > 1) {
+              const arcHeaderRow = arcData[0].map(h => String(h || '').trim().toLowerCase());
+              const arcListIdx = findColIdx(arcHeaderRow, ['task list', 'list_name', 'list', 'list_id', 'category', 'category_id']);
+
               for (let r = 1; r < arcData.length; r++) {
                 const row = arcData[r];
                 const dt = parseSheetDate(row[0]);
@@ -1863,10 +1972,15 @@ function createDailyReport(startDateTime, endDateTime) {
                   const itemType = String(row[1] || '').trim().toLowerCase();
                   const itemTitle = String(row[3] || '').trim();
                   const itemNote = String(row[4] || '').trim();
-                  const noteSuffix = itemNote ? ` - Note: ${itemNote}` : '';
+                  const noteSuffix = itemNote ? ` — Note: ${itemNote}` : '';
+                  const rawArcList = arcListIdx !== -1 ? String(row[arcListIdx] || '').trim() : '';
+                  const arcListName = rawArcList
+                    ? ((categoriesContext && categoriesContext.appListsById[rawArcList] && categoriesContext.appListsById[rawArcList].name) || defaultCategoryDisplayName(rawArcList))
+                    : '';
+                  const arcListTaskText = arcListName ? `${arcListName}: ${itemTitle}` : itemTitle;
 
                   if (itemType === 'calendar' || itemType === 'calendar event' || itemType === 'event') {
-                    const alreadyRecorded = eventsCompleted.some(e => e.title === itemTitle);
+                    const alreadyRecorded = eventsCompleted.some(e => e.title.toLowerCase() === itemTitle.toLowerCase());
                     if (!alreadyRecorded) {
                       eventsCompleted.push({
                         timestamp: dt,
@@ -1876,21 +1990,22 @@ function createDailyReport(startDateTime, endDateTime) {
                       });
                       chronologicalEvents.push({
                         timestamp: dt,
-                        text: `Calendar Event Completed (Archived): ${itemTitle}${noteSuffix}`
+                        text: `[Event Completed] ${itemTitle}${noteSuffix}`
                       });
                     }
                   } else {
-                    const alreadyRecorded = tasksCompleted.some(t => t.title === itemTitle);
+                    const alreadyRecorded = tasksCompleted.some(t => t.title.toLowerCase() === itemTitle.toLowerCase());
                     if (!alreadyRecorded) {
                       tasksCompleted.push({
                         timestamp: dt,
                         title: itemTitle,
+                        listName: arcListName,
                         note: itemNote,
-                        text: `${itemTitle}${noteSuffix}`
+                        text: `${arcListTaskText}${noteSuffix}`
                       });
                       chronologicalEvents.push({
                         timestamp: dt,
-                        text: `Task Completed (Archived): ${itemTitle}${noteSuffix}`
+                        text: `[Task Accomplished] ${arcListTaskText}${noteSuffix}`
                       });
                     }
                   }
@@ -1913,6 +2028,20 @@ function createDailyReport(startDateTime, endDateTime) {
   // --- Contacts Documents Scanning (Contacts / Contracts Folder) ---
   const contactFolderIds = new Set();
   const contactFolders = [];
+
+  // 0. If preferences.contactsFolder or preferences.contractsFolder is a Drive folder ID, resolve directly
+  [preferences.contactsFolder, preferences.contractsFolder].filter(Boolean).forEach(val => {
+    try {
+      const f = DriveApp.getFolderById(val);
+      if (f && !f.isTrashed() && !contactFolderIds.has(f.getId())) {
+        contactFolderIds.add(f.getId());
+        contactFolders.push(f);
+      }
+    } catch (e) {
+      // Not a folder ID; will be searched by name below
+    }
+  });
+
   const candidateContactFolderNames = [
     preferences.contractsFolder,
     preferences.contactsFolder,
@@ -1963,21 +2092,15 @@ function createDailyReport(startDateTime, endDateTime) {
         const createdDate = file.getDateCreated();
         const updatedDate = file.getLastUpdated();
 
-        const isCreatedToday = (createdDate >= startDateTime && createdDate <= endDateTime);
-        const isUpdatedToday = (updatedDate >= startDateTime && updatedDate <= endDateTime);
+        const isCreatedInRange = (createdDate >= startDateTime && createdDate <= endDateTime);
+        const isUpdatedInRange = (updatedDate >= startDateTime && updatedDate <= endDateTime);
 
-        if (isCreatedToday || isUpdatedToday) {
+        if (isCreatedInRange || isUpdatedInRange) {
           const docName = file.getName();
           const alreadyExists = contactsCreatedOrUpdated.some(c => c.id === file.getId());
           if (!alreadyExists) {
-            const timestamp = isUpdatedToday ? updatedDate : createdDate;
-            let actionLabel = "Updated";
-            if (isCreatedToday && !isUpdatedToday) {
-              actionLabel = "Created";
-            } else if (isCreatedToday && isUpdatedToday) {
-              const diffMs = Math.abs(updatedDate.getTime() - createdDate.getTime());
-              actionLabel = diffMs < 60000 ? "Created" : "Created/Updated";
-            }
+            const timestamp = isCreatedInRange ? createdDate : updatedDate;
+            const actionLabel = isCreatedInRange ? "Created" : "Updated";
 
             contactsCreatedOrUpdated.push({
               id: file.getId(),
@@ -1985,12 +2108,12 @@ function createDailyReport(startDateTime, endDateTime) {
               name: docName,
               action: actionLabel,
               url: file.getUrl(),
-              text: `${docName} (${actionLabel})`
+              text: `[${actionLabel}] ${docName}`
             });
 
             chronologicalEvents.push({
               timestamp: timestamp,
-              text: `Contact Doc ${actionLabel}: ${docName}`,
+              text: `[Contact ${actionLabel}] ${docName}`,
               url: file.getUrl()
             });
           }
@@ -2001,10 +2124,10 @@ function createDailyReport(startDateTime, endDateTime) {
     }
   });
 
-  Logger.log(`Loaded ${contactsCreatedOrUpdated.length} contact document(s) created or updated today.`);
+  Logger.log(`Loaded ${contactsCreatedOrUpdated.length} contact document(s) created or updated.`);
   
-  // --- STEP 1: Document & Spreadsheet Creations ---
-  const creationsQuery = `modifiedDate >= '${yyyy}-${mm}-${dd}T00:00:00' and trashed = false`;
+  // --- STEP 1: Document & File Creations ---
+  const creationsQuery = `modifiedDate >= '${startStr}' and trashed = false`;
   const creationsIter = DriveApp.searchFiles(creationsQuery);
   while (creationsIter.hasNext()) {
     const file = creationsIter.next();
@@ -2012,6 +2135,8 @@ function createDailyReport(startDateTime, endDateTime) {
     if (createdDate < startDateTime || createdDate > endDateTime) continue;
     
     const fileName = file.getName();
+    const mime = file.getMimeType();
+    if (mime === 'application/vnd.google-apps.folder') continue;
     
     // Exclusions
     if (systemNames.indexOf(fileName) !== -1 || fileName === PREFERENCE_FILE_NAME || fileName === PREFERENCE_SPREADSHEET_NAME) continue;
@@ -2033,62 +2158,80 @@ function createDailyReport(startDateTime, endDateTime) {
     }
     if (inLogFolder || inContactFolder) continue;
     
-    let typeLabel = "File";
-    const mime = file.getMimeType();
-    if (mime === 'application/vnd.google-apps.document') {
-      typeLabel = "Document";
-    } else if (mime === 'application/vnd.google-apps.spreadsheet') {
-      typeLabel = "Spreadsheet";
-    }
-    
     filesCreated.push({
       timestamp: createdDate,
       name: fileName,
-      typeLabel: typeLabel,
       url: file.getUrl(),
-      text: `${typeLabel}: ${fileName}`
+      text: fileName
     });
 
     chronologicalEvents.push({
       timestamp: createdDate,
-      text: `${typeLabel} Created: ${fileName}`,
+      text: `[File Created] ${fileName}`,
       url: file.getUrl()
     });
   }
   
-  // --- STEP 2: Spreadsheet Updates (Logging) ---
+  // --- STEP 2: Spreadsheet Updates (Log Events Created Today) ---
+  // Files in the Logs folder updated during (or after) the target day; report rows whose date/time matches the target day.
+  const seenLogKeys = new Set();
   if (logFolderId) {
     const logFolder = DriveApp.getFolderById(logFolderId);
-    const sheetsIter = logFolder.getFilesByType('application/vnd.google-apps.spreadsheet');
+    const sheetsIter = logFolder.getFilesByType(MimeType.GOOGLE_SHEETS);
+    let checkedLogSheets = 0;
     while (sheetsIter.hasNext()) {
       const sheetFile = sheetsIter.next();
       const updated = sheetFile.getLastUpdated();
-      if (updated >= startDateTime && updated <= endDateTime) {
-        const category = sheetFile.getName();
+      // Include any log sheet updated on or after startDateTime (covers sheets updated on target day even if updated again after midnight)
+      if (updated >= startDateTime) {
+        checkedLogSheets++;
+        const fileName = sheetFile.getName();
         try {
           const spreadsheet = SpreadsheetApp.openById(sheetFile.getId());
           const sheets = spreadsheet.getSheets();
           sheets.forEach(sh => {
+            const tabName = sh.getName();
+            const logName = (fileName.toLowerCase().startsWith("log - ") && tabName.toLowerCase() !== "sheet1")
+              ? tabName
+              : fileName;
             const range = sh.getDataRange();
             const values = range.getValues();
             values.forEach(row => {
               const parsed = parseDateTimeAndText(row);
               if (parsed) {
                 const ts = parsed.timestamp;
-                if (ts >= startDateTime && ts <= endDateTime) {
-                  chronologicalEvents.push({
-                    timestamp: ts,
-                    text: `Log:${category} - ${parsed.text}`
-                  });
+                const tsDateStr = Utilities.formatDate(ts, tz, "yyyy-MM-dd");
+                if ((ts >= startDateTime && ts <= endDateTime) || tsDateStr === dateString) {
+                  const dtStr = parsed.hasTime
+                    ? Utilities.formatDate(ts, tz, "yyyy-MM-dd HH:mm")
+                    : dateString;
+                  const logKey = `${dtStr}|${logName.toLowerCase()}|${parsed.text.toLowerCase()}`;
+                  if (!seenLogKeys.has(logKey)) {
+                    seenLogKeys.add(logKey);
+                    logEvents.push({
+                      timestamp: ts,
+                      hideTimePrefix: true,
+                      logName: logName,
+                      note: parsed.text,
+                      text: `${dtStr}: ${logName}: ${parsed.text}`
+                    });
+                    chronologicalEvents.push({
+                      timestamp: ts,
+                      text: `[Log Event] ${logName}: ${parsed.text}`
+                    });
+                  }
                 }
               }
             });
           });
         } catch (e) {
-          Logger.log(`Error parsing spreadsheet log ${category}: ${e.toString()}`);
+          Logger.log(`Error parsing spreadsheet log ${fileName}: ${e.toString()}`);
         }
       }
     }
+    Logger.log(`Checked ${checkedLogSheets} updated log spreadsheet(s) in Logs folder; captured ${logEvents.length} log event(s).`);
+  } else {
+    Logger.log("Warning: Logs folder could not be resolved; skipping Log Events.");
   }
   
   // --- STEP 5: Advanced Document Parsing (Deep Scan) ---
@@ -2098,7 +2241,7 @@ function createDailyReport(startDateTime, endDateTime) {
     const docFile = modifiedIter.next();
     const docName = docFile.getName();
     
-    // Check if created today (already handled in Step 1)
+    // Check if created in range (already handled in Step 1)
     const createdDate = docFile.getDateCreated();
     if (createdDate >= startDateTime && createdDate <= endDateTime) {
       continue;
@@ -2136,7 +2279,7 @@ function createDailyReport(startDateTime, endDateTime) {
         const addressInfo = lines.join(", ");
         chronologicalEvents.push({
           timestamp: docFile.getLastUpdated(),
-          text: `Location Update (${docName}): ${addressInfo}`,
+          text: `[Location Update] (${docName}): ${addressInfo}`,
           url: docFile.getUrl()
         });
       }
@@ -2144,9 +2287,10 @@ function createDailyReport(startDateTime, endDateTime) {
       // 2. Linked Notes
       allTasks.forEach(task => {
         if (task.text && (docText.includes(task.id) || docText.includes(task.text))) {
+          const listPrefix = task.listName ? `${task.listName}: ` : '';
           chronologicalEvents.push({
             timestamp: docFile.getLastUpdated(),
-            text: `Linked Note: Document "${docName}" is associated with Task "${task.text}"`,
+            text: `[Linked Note] Document "${docName}" is associated with Task "${listPrefix}${task.text}"`,
             url: docFile.getUrl()
           });
         }
@@ -2167,7 +2311,7 @@ function createDailyReport(startDateTime, endDateTime) {
           const entryText = match[6].trim() || "Notes Entry";
           chronologicalEvents.push({
             timestamp: entryTime,
-            text: `Doc Entry (${docName}): ${entryText}`,
+            text: `[Doc Entry] (${docName}): ${entryText}`,
             url: docFile.getUrl()
           });
         }
@@ -2180,10 +2324,11 @@ function createDailyReport(startDateTime, endDateTime) {
   // Sort all collections chronologically (24-hour normalized)
   const sortByTimestamp = (a, b) => a.timestamp.getTime() - b.timestamp.getTime();
   tasksCompleted.sort(sortByTimestamp);
-  eventsCompleted.sort(sortByTimestamp);
-  filesCreated.sort(sortByTimestamp);
   tasksCreated.sort(sortByTimestamp);
+  eventsCompleted.sort(sortByTimestamp);
   eventsCreated.sort(sortByTimestamp);
+  logEvents.sort(sortByTimestamp);
+  filesCreated.sort(sortByTimestamp);
   contactsCreatedOrUpdated.sort(sortByTimestamp);
   chronologicalEvents.sort(sortByTimestamp);
   
@@ -2242,8 +2387,8 @@ function createDailyReport(startDateTime, endDateTime) {
     } else {
       items.forEach(item => {
         const p = body.appendParagraph("");
-        if (item.timestamp) {
-          const timeStr = Utilities.formatDate(item.timestamp, Session.getScriptTimeZone(), "HH:mm");
+        if (item.timestamp && !item.hideTimePrefix) {
+          const timeStr = Utilities.formatDate(item.timestamp, tz, "HH:mm");
           const timeRun = p.appendText(`[${timeStr}] `);
           timeRun.setForegroundColor("#2E7D32");
           timeRun.setBold(true);
@@ -2267,28 +2412,31 @@ function createDailyReport(startDateTime, endDateTime) {
     body.appendParagraph(""); // Space between sections
   };
 
-  // 1. Tasks Completed
-  appendChronicleSection("Tasks Completed", tasksCompleted, "No tasks completed today.");
+  // 1. Tasks Accomplished Today (list:task)
+  appendChronicleSection("Tasks Accomplished Today", tasksCompleted, "No tasks accomplished today.");
 
-  // 2. Events Completed
-  appendChronicleSection("Events Completed", eventsCompleted, "No events completed today.");
+  // 2. Tasks Created Today (list:task)
+  appendChronicleSection("Tasks Created Today", tasksCreated, "No tasks created today.");
 
-  // 3. Files Created
+  // 3. Calendar Events Completed Today (event)
+  appendChronicleSection("Calendar Events Completed Today", eventsCompleted, "No calendar events completed today.");
+
+  // 4. Calendar Events Created Today (event)
+  appendChronicleSection("Calendar Events Created Today", eventsCreated, "No calendar events created today.");
+
+  // 5. Log Events Created Today (datetime:Log Name:Note)
+  appendChronicleSection("Log Events Created Today", logEvents, "No log events created today.");
+
+  // 6. Files Created
   appendChronicleSection("Files Created", filesCreated, "No files created today.");
 
-  // 4. Tasks Created
-  appendChronicleSection("Tasks Created", tasksCreated, "No tasks created today.");
+  // 7. Contacts Created or Updated
+  appendChronicleSection("Contacts Created or Updated", contactsCreatedOrUpdated, "No contacts created or updated today.");
 
-  // 5. Events Created
-  appendChronicleSection("Events Created", eventsCreated, "No events created today.");
-
-  // 6. Contacts created or updated today
-  appendChronicleSection("Contacts created or updated today", contactsCreatedOrUpdated, "No contacts created or updated today.");
-
-  // 7. Chronological View of All Tasks, Events, and Files
+  // 8. Chronological View of all Tasks, Events, Files and Log Entries
   body.appendHorizontalRule();
   body.appendParagraph("");
-  appendChronicleSection("Chronological View of All Tasks, Events, and Files", chronologicalEvents, "No activity recorded today.");
+  appendChronicleSection("Chronological View of all Tasks, Events, Files and Log Entries", chronologicalEvents, "No tasks, events, files, or log entries recorded today.");
   
   // Footer
   body.appendParagraph("").appendHorizontalRule();
@@ -2301,6 +2449,117 @@ function createDailyReport(startDateTime, endDateTime) {
   footerText.setBold(true);
   
   doc.saveAndClose();
+}
+
+
+/**
+ * Syncs all Google Spreadsheets inside the Logs folder into the "Log Files" tab
+ * of CapIt-Configuration (columns: Log Name | Sheet ID | Last Updated).
+ * This allows drive.file-scoped clients (Capit-Desktop, Grabit) to read all log sheets
+ * via the Google Sheets API regardless of which app created each sheet.
+ * Can also be run manually once from the Apps Script editor to backfill existing logs.
+ */
+function syncLogFilesIndex(optionalLogFolderId) {
+  const preferences = loadPreferences();
+  if (!preferences) {
+    Logger.log("syncLogFilesIndex: Could not load preferences.");
+    return 0;
+  }
+
+  let logFolder = null;
+  if (optionalLogFolderId) {
+    try {
+      const f = DriveApp.getFolderById(optionalLogFolderId);
+      if (f && !f.isTrashed()) logFolder = f;
+    } catch (e) {}
+  }
+
+  if (!logFolder) {
+    const rawLogPref = preferences.logFolder || preferences.logfolder || preferences.logsFolder || preferences.logsfolder || "";
+    if (rawLogPref) {
+      try {
+        const f = DriveApp.getFolderById(rawLogPref);
+        if (f && !f.isTrashed()) logFolder = f;
+      } catch (e) {}
+    }
+    if (!logFolder && preferences.notesFolder) {
+      const nfIter = DriveApp.getFoldersByName(preferences.notesFolder);
+      if (nfIter.hasNext()) {
+        const nf = nfIter.next();
+        const subIter = nf.getFoldersByName(rawLogPref || "Logs");
+        if (subIter.hasNext()) {
+          logFolder = subIter.next();
+        } else if (rawLogPref && rawLogPref !== "Logs") {
+          const defIter = nf.getFoldersByName("Logs");
+          if (defIter.hasNext()) logFolder = defIter.next();
+        }
+      }
+    }
+    if (!logFolder) {
+      const globalIter = DriveApp.getFoldersByName("Logs");
+      if (globalIter.hasNext()) logFolder = globalIter.next();
+    }
+  }
+
+  if (!logFolder) {
+    Logger.log("syncLogFilesIndex: Logs folder not found.");
+    return 0;
+  }
+
+  // Locate CapIt-Configuration spreadsheet
+  let configSS = null;
+  try {
+    const activeSS = SpreadsheetApp.getActiveSpreadsheet();
+    if (activeSS && (activeSS.getName() === PREFERENCE_SPREADSHEET_NAME || activeSS.getSheetByName(PREFERENCE_SHEET_TAB_NAME))) {
+      configSS = activeSS;
+    }
+  } catch (e) {}
+
+  if (!configSS) {
+    const files = DriveApp.getFilesByName(PREFERENCE_SPREADSHEET_NAME);
+    while (files.hasNext()) {
+      const file = files.next();
+      if (file.getMimeType() === MimeType.GOOGLE_SHEETS) {
+        try {
+          const tempSS = SpreadsheetApp.open(file);
+          if (tempSS.getSheetByName(PREFERENCE_SHEET_TAB_NAME)) {
+            configSS = tempSS;
+            break;
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  if (!configSS) {
+    Logger.log(`syncLogFilesIndex: Spreadsheet "${PREFERENCE_SPREADSHEET_NAME}" not found.`);
+    return 0;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const rows = [];
+  const sheetsIter = logFolder.getFilesByType(MimeType.GOOGLE_SHEETS);
+  while (sheetsIter.hasNext()) {
+    const f = sheetsIter.next();
+    if (f.isTrashed()) continue;
+    rows.push([
+      f.getName(),
+      f.getId(),
+      Utilities.formatDate(f.getLastUpdated(), tz, "yyyy-MM-dd'T'HH:mm:ss'Z'")
+    ]);
+  }
+  rows.sort((a, b) => a[0].toLowerCase().localeCompare(b[0].toLowerCase()));
+
+  let logFilesSheet = configSS.getSheetByName(LOG_FILES_SHEET_TAB_NAME);
+  if (!logFilesSheet) {
+    logFilesSheet = configSS.insertSheet(LOG_FILES_SHEET_TAB_NAME);
+  }
+  logFilesSheet.clearContents();
+  const output = [["Log Name", "Sheet ID", "Last Updated"]].concat(rows);
+  logFilesSheet.getRange(1, 1, output.length, 3).setValues(output);
+
+  Logger.log(`syncLogFilesIndex: Indexed ${rows.length} log spreadsheet(s) into "${PREFERENCE_SPREADSHEET_NAME}" -> "${LOG_FILES_SHEET_TAB_NAME}".`);
+  return rows.length;
 }
 
 
@@ -2336,53 +2595,149 @@ function parseSheetDate(val) {
 
 /**
  * Robust datetime parser that parses rows of log spreadsheets.
- * Supports MM-dd-yyyy HH:mm:ss and variations with / or .
+ * Supports Date objects, YYYY-MM-DD HH:mm(:ss) (with optional AM/PM),
+ * MM-dd-yyyy / MM/dd/yyyy HH:mm(:ss) (with optional comma & AM/PM),
+ * 2-digit years, date-only + adjacent time column, and ISO timestamps.
  */
 function parseDateTimeAndText(row) {
   if (!row || row.length === 0) return null;
+  const firstHeader = String(row[0] || '').trim().toLowerCase();
+  if (firstHeader === 'timestamp' || firstHeader === 'date' || firstHeader === 'date/time' || firstHeader === 'datetime') {
+    return null;
+  }
+
+  const applyAmPm = (hour, ampm) => {
+    if (!ampm) return hour;
+    const ap = ampm.toUpperCase();
+    if (ap === 'PM' && hour !== 12) return hour + 12;
+    if (ap === 'AM' && hour === 12) return 0;
+    return hour;
+  };
+
+  const parseTimeOnly = (val) => {
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      return { hour: val.getHours(), minute: val.getMinutes(), second: val.getSeconds() };
+    }
+    if (typeof val !== 'string') return null;
+    const m = val.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(AM|PM)?$/i);
+    if (!m) return null;
+    const hour = applyAmPm(parseInt(m[1], 10), m[4]);
+    const minute = parseInt(m[2], 10);
+    const second = m[3] ? parseInt(m[3], 10) : 0;
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+    return { hour: hour, minute: minute, second: second };
+  };
+
   let timestamp = null;
-  
+  let hasTime = false;
+  let tsColIdx = -1;
+  let timeColIdx = -1;
+
   for (let i = 0; i < row.length; i++) {
     let val = row[i];
     if (val instanceof Date) {
       if (!isNaN(val.getTime())) {
         timestamp = val;
+        hasTime = (val.getHours() !== 0 || val.getMinutes() !== 0 || val.getSeconds() !== 0);
+        tsColIdx = i;
         break;
       }
     } else if (typeof val === 'string' && val.trim() !== '') {
-      const match = val.trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})$/);
-      if (match) {
-        const month = parseInt(match[1], 10) - 1;
-        const day = parseInt(match[2], 10);
-        const year = parseInt(match[3], 10);
-        const hour = parseInt(match[4], 10);
-        const minute = parseInt(match[5], 10);
-        const second = parseInt(match[6], 10);
+      const s = val.trim().replace(/,\s+/g, ' ').replace(/\s+/g, ' ');
+
+      // 1. YYYY-MM-DD[T ]HH:mm(:ss)(.ms) [AM/PM]
+      const isoMatch = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?\s*(AM|PM)?/i);
+      if (isoMatch) {
+        const year = parseInt(isoMatch[1], 10);
+        const month = parseInt(isoMatch[2], 10) - 1;
+        const day = parseInt(isoMatch[3], 10);
+        const hour = applyAmPm(parseInt(isoMatch[4], 10), isoMatch[7]);
+        const minute = parseInt(isoMatch[5], 10);
+        const second = isoMatch[6] ? parseInt(isoMatch[6], 10) : 0;
         const d = new Date(year, month, day, hour, minute, second);
         if (!isNaN(d.getTime())) {
           timestamp = d;
+          hasTime = true;
+          tsColIdx = i;
+          break;
+        }
+      }
+
+      // 2. MM-dd-yyyy or MM/dd/yyyy (2- or 4-digit year) + HH:mm(:ss)(.ms) [AM/PM]
+      const mdyMatch = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?\s*(AM|PM)?/i);
+      if (mdyMatch) {
+        const month = parseInt(mdyMatch[1], 10) - 1;
+        const day = parseInt(mdyMatch[2], 10);
+        let year = parseInt(mdyMatch[3], 10);
+        if (year < 100) year += 2000;
+        const hour = applyAmPm(parseInt(mdyMatch[4], 10), mdyMatch[7]);
+        const minute = parseInt(mdyMatch[5], 10);
+        const second = mdyMatch[6] ? parseInt(mdyMatch[6], 10) : 0;
+        const d = new Date(year, month, day, hour, minute, second);
+        if (!isNaN(d.getTime())) {
+          timestamp = d;
+          hasTime = true;
+          tsColIdx = i;
+          break;
+        }
+      }
+
+      // 3. Date-only YYYY-MM-DD
+      const isoDateOnly = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+      if (isoDateOnly) {
+        const d = new Date(parseInt(isoDateOnly[1], 10), parseInt(isoDateOnly[2], 10) - 1, parseInt(isoDateOnly[3], 10), 0, 0, 0);
+        if (!isNaN(d.getTime())) {
+          timestamp = d;
+          hasTime = false;
+          tsColIdx = i;
+          break;
+        }
+      }
+
+      // 4. Date-only MM-dd-yyyy or MM/dd/yy
+      const mdyDateOnly = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+      if (mdyDateOnly) {
+        let year = parseInt(mdyDateOnly[3], 10);
+        if (year < 100) year += 2000;
+        const d = new Date(year, parseInt(mdyDateOnly[1], 10) - 1, parseInt(mdyDateOnly[2], 10), 0, 0, 0);
+        if (!isNaN(d.getTime())) {
+          timestamp = d;
+          hasTime = false;
+          tsColIdx = i;
           break;
         }
       }
     }
   }
 
-
   if (timestamp) {
+    // If date-only, check if the next column holds a standalone time
+    if (!hasTime && tsColIdx + 1 < row.length) {
+      const tOnly = parseTimeOnly(row[tsColIdx + 1]);
+      if (tOnly) {
+        timestamp = new Date(
+          timestamp.getFullYear(),
+          timestamp.getMonth(),
+          timestamp.getDate(),
+          tOnly.hour,
+          tOnly.minute,
+          tOnly.second
+        );
+        hasTime = true;
+        timeColIdx = tsColIdx + 1;
+      }
+    }
+
     let bodyParts = [];
     for (let i = 0; i < row.length; i++) {
+      if (i === tsColIdx || i === timeColIdx) continue;
       let val = row[i];
-      if (val instanceof Date) continue;
-      if (typeof val === 'string' && val.trim() !== '') {
-        const match = val.trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})$/);
-        if (match) continue;
-        bodyParts.push(val);
-      } else if (val !== null && val !== undefined && val !== '') {
-        bodyParts.push(val.toString());
+      if (val !== null && val !== undefined && String(val).trim() !== '') {
+        bodyParts.push(String(val).trim());
       }
     }
     const text = bodyParts.join(" - ");
-    return { timestamp: timestamp, text: text };
+    return { timestamp: timestamp, hasTime: hasTime, text: text };
   }
   return null;
 }
@@ -3177,7 +3532,7 @@ function saveCalendarSyncMap(syncMap) {
 }
 
 
-// --- TWO-WAY TASKS SYNC (App <-> Google Tasks, per-list, ignoring "Reminders") ---
+// --- TWO-WAY TASKS SYNC (App <-> Google Tasks, per-list) ---
 
 const TASKS_SYNC_MAP_PROPERTY = 'QNS_TASKS_SYNC_MAP';
 const CATEGORIES_SHEET_TAB_NAMES = ['Categories', 'Lists', 'Task Lists'];
@@ -3185,7 +3540,7 @@ const CATEGORIES_SHEET_TAB_NAMES = ['Categories', 'Lists', 'Task Lists'];
 
 /**
  * Triggered two-way sync between CapIt ("Tasks" & "Categories" sheets) and Google Tasks.
- * - Creates a Google Tasks list for each list/category in the app (ignoring "Reminders").
+ * - Creates a Google Tasks list for each list/category in the app.
  * - Syncs tasks two-way between each list in the app and its corresponding Google Tasks list.
  */
 function triggered_synctasks() {
@@ -3264,7 +3619,7 @@ function triggered_synctasks() {
   // 1. Load app lists from Categories/Lists tab (if present) and distinct category_id values in Tasks
   const categoriesContext = loadAppCategoriesContext(tasksSpreadsheet, allSheets, taskData, colIdx, userAccount);
 
-  // 2. Sync Lists two-way (create a Google Tasks list for each app list, ignoring "Reminders")
+  // 2. Sync Lists two-way (create a Google Tasks list for each app list)
   const listResolution = syncGoogleTaskListsTwoWay(
     categoriesContext,
     listSyncMap,
@@ -3277,7 +3632,7 @@ function triggered_synctasks() {
 
   const eligibleGtaskLists = listResolution.eligibleGtaskLists;
   if (eligibleGtaskLists.length === 0) {
-    Logger.log("No eligible Google Tasks lists found (excluding 'Reminders'). Aborting tasks sync.");
+    Logger.log("No Google Tasks lists found. Aborting tasks sync.");
     return;
   }
 
@@ -3604,6 +3959,13 @@ function triggered_synctasks() {
     `GTasks->App [Added: ${addedFromGtasks}, Updated: ${updatedFromGtasks}, Cancelled: ${cancelledFromGtasks}], ` +
     `Skipped: ${skippedCount}.`
   );
+
+  // Also refresh the Log Files registry in CapIt-Configuration so drive.file-scoped apps see all log sheets
+  try {
+    syncLogFilesIndex();
+  } catch (e) {
+    Logger.log(`Notice: syncLogFilesIndex in triggered_synctasks skipped/failed: ${e.toString()}`);
+  }
 }
 
 
@@ -3653,7 +4015,6 @@ function loadAppCategoriesContext(tasksSpreadsheet, allSheets, taskData, colIdx,
 
         const effectiveId = listId || listName;
         const effectiveName = listName || defaultCategoryDisplayName(effectiveId);
-        if (effectiveName.toLowerCase() === 'reminders') continue;
 
         appListsById[effectiveId] = { id: effectiveId, name: effectiveName };
       }
@@ -3667,9 +4028,7 @@ function loadAppCategoriesContext(tasksSpreadsheet, allSheets, taskData, colIdx,
       if (!rawCat) continue;
       if (!appListsById[rawCat]) {
         const displayName = defaultCategoryDisplayName(rawCat);
-        if (displayName.toLowerCase() !== 'reminders') {
-          appListsById[rawCat] = { id: rawCat, name: displayName };
-        }
+        appListsById[rawCat] = { id: rawCat, name: displayName };
       }
     }
   }
@@ -3695,7 +4054,7 @@ function defaultCategoryDisplayName(categoryId) {
 
 
 /**
- * Ensures every app list has a Google Tasks list (ignoring "Reminders") and maps
+ * Ensures every app list has a Google Tasks list and maps
  * any additional Google Tasks lists back into the app.
  */
 function syncGoogleTaskListsTwoWay(categoriesContext, listSyncMap, preferences, tz) {
@@ -3705,7 +4064,7 @@ function syncGoogleTaskListsTwoWay(categoriesContext, listSyncMap, preferences, 
 
   let listsResponse = Tasks.Tasklists.list({ maxResults: 100 });
   let rawItems = (listsResponse && listsResponse.items) ? listsResponse.items : [];
-  let eligibleGtaskLists = rawItems.filter(tl => String(tl.title || '').trim().toLowerCase() !== 'reminders');
+  let eligibleGtaskLists = rawItems.slice();
 
   const gtaskListById = {};
   const gtaskListByLowerTitle = {};
@@ -3719,7 +4078,7 @@ function syncGoogleTaskListsTwoWay(categoriesContext, listSyncMap, preferences, 
   for (let i = 0; i < appListIds.length; i++) {
     const appList = categoriesContext.appListsById[appListIds[i]];
     const lowerName = appList.name.trim().toLowerCase();
-    if (!lowerName || lowerName === 'reminders') continue;
+    if (!lowerName) continue;
 
     let matchedTl = null;
     const existingListSync = listSyncMap[appList.id];
@@ -3759,7 +4118,7 @@ function syncGoogleTaskListsTwoWay(categoriesContext, listSyncMap, preferences, 
     if (gtaskListIdToAppListId[tl.id]) continue;
 
     const tlTitle = String(tl.title || '').trim();
-    if (!tlTitle || tlTitle.toLowerCase() === 'reminders') continue;
+    if (!tlTitle) continue;
 
     const newAppListId = 'cat_' + tl.id;
     gtaskListIdToAppListId[tl.id] = newAppListId;
@@ -3880,4 +4239,304 @@ function saveTasksSyncMap(syncState) {
   } catch (e) {
     Logger.log(`Error saving tasks sync map: ${e.toString()}`);
   }
+}
+
+
+// --- TODAY'S PLAN EMAIL ---
+
+/**
+ * Triggered daily at 5 AM to email "Today's Plan" to the account email:
+ * 1. Calendar Events for today
+ * 2. Scheduled Tasks (tasks with alarm_datetime today)
+ * 3. First 10 tasks from the "Today's Tasks" list
+ */
+function triggered_todays_plan() {
+  if (!checkPreferencesFileExists()) { return; }
+  Logger.log("Starting triggered_todays_plan...");
+
+  const preferences = loadPreferences();
+  if (!preferences) {
+    Logger.log("Failed to load preferences. Aborting Today's Plan.");
+    return;
+  }
+
+  const recipientEmail = String(
+    preferences.accountEmail ||
+    preferences.yourGmailAddress ||
+    Session.getActiveUser().getEmail() ||
+    ''
+  ).trim();
+  if (!recipientEmail) {
+    Logger.log("No account email configured in CapIt-Configuration (accountEmail / yourGmailAddress). Aborting Today's Plan.");
+    return;
+  }
+
+  const tasksSpreadsheet = findTasksCalendarSpreadsheet(preferences);
+  if (!tasksSpreadsheet) {
+    Logger.log(`Tasks/Calendar spreadsheet "${TASKS_CALENDAR_SPREADSHEET_NAME}" not found. Aborting Today's Plan.`);
+    return;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+  const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  const userAccount = String(preferences.accountEmail || preferences.yourGmailAddress || '').trim().toLowerCase();
+  const allSheets = tasksSpreadsheet.getSheets();
+
+  const calendarEvents = loadTodaysCalendarEvents(tasksSpreadsheet, allSheets, todayStart, todayEnd, userAccount, tz);
+  const taskSummary = loadTodaysTasksSummary(tasksSpreadsheet, allSheets, todayStart, todayEnd, userAccount, tz);
+
+  const dateLabel = Utilities.formatDate(now, tz, 'EEEE, MMMM d, yyyy');
+  const emailContent = formatTodaysPlanEmail(dateLabel, calendarEvents, taskSummary.scheduledTasks, taskSummary.todaysTasks);
+
+  GmailApp.sendEmail(recipientEmail, "Today's Plan", emailContent.plainBody, {
+    htmlBody: emailContent.htmlBody
+  });
+
+  Logger.log(
+    `triggered_todays_plan sent to ${recipientEmail}. ` +
+    `Events: ${calendarEvents.length}, Scheduled Tasks: ${taskSummary.scheduledTasks.length}, Today's Tasks: ${taskSummary.todaysTasks.length}.`
+  );
+}
+
+
+/**
+ * Loads non-cancelled Calendar Events occurring today from the "Calendar Events" sheet.
+ */
+function loadTodaysCalendarEvents(tasksSpreadsheet, allSheets, todayStart, todayEnd, userAccount, tz) {
+  const calSheet = tasksSpreadsheet.getSheetByName(CALENDAR_EVENTS_SHEET_TAB_NAME) ||
+                   allSheets.find(s => s.getName().trim().toLowerCase() === CALENDAR_EVENTS_SHEET_TAB_NAME.toLowerCase());
+  if (!calSheet) return [];
+
+  const calData = calSheet.getDataRange().getValues();
+  if (!calData || calData.length < 2) return [];
+
+  const headerRow = calData[0].map(h => String(h || '').trim().toLowerCase());
+  const findCol = (names) => {
+    for (let i = 0; i < names.length; i++) {
+      const idx = headerRow.indexOf(names[i].toLowerCase());
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const colIdx = {
+    account: findCol(['account']),
+    title: findCol(['title', 'event_title', 'name', 'summary']),
+    status: findCol(['status']),
+    isCancelled: findCol(['is_cancelled', 'cancelled']),
+    eventDate: findCol(['event_date', 'start_date', 'date']),
+    eventTime: findCol(['event_time', 'start_time', 'time']),
+    endDate: findCol(['end_date']),
+    endTime: findCol(['end_time']),
+    location: findCol(['location', 'address'])
+  };
+
+  if (colIdx.title === -1 || colIdx.eventDate === -1) return [];
+
+  const events = [];
+  for (let r = 1; r < calData.length; r++) {
+    const row = calData[r];
+    const title = String(row[colIdx.title] || '').trim();
+    if (!title) continue;
+
+    if (colIdx.account !== -1 && userAccount) {
+      const rowAcc = String(row[colIdx.account] || '').trim().toLowerCase();
+      if (rowAcc && rowAcc !== userAccount) continue;
+    }
+
+    const status = colIdx.status !== -1 ? String(row[colIdx.status] || '').trim().toLowerCase() : '';
+    const isCancelledFlag = colIdx.isCancelled !== -1 && (
+      row[colIdx.isCancelled] === true ||
+      String(row[colIdx.isCancelled]).trim().toLowerCase() === 'true' ||
+      row[colIdx.isCancelled] === 1
+    );
+    if (status === 'cancelled' || isCancelledFlag) continue;
+
+    const timing = buildCalendarEventTiming(
+      row[colIdx.eventDate],
+      colIdx.eventTime !== -1 ? row[colIdx.eventTime] : null,
+      colIdx.endDate !== -1 ? row[colIdx.endDate] : null,
+      colIdx.endTime !== -1 ? row[colIdx.endTime] : null
+    );
+    if (!timing) continue;
+
+    const fallsToday = timing.isAllDay
+      ? (timing.start <= todayEnd && timing.end > todayStart)
+      : (timing.start <= todayEnd && timing.end >= todayStart);
+    if (!fallsToday) continue;
+
+    const timeLabel = timing.isAllDay
+      ? 'All Day'
+      : `${Utilities.formatDate(timing.start, tz, 'h:mm a')} - ${Utilities.formatDate(timing.end, tz, 'h:mm a')}`;
+    const location = colIdx.location !== -1 ? String(row[colIdx.location] || '').trim() : '';
+
+    events.push({
+      sortMs: timing.start.getTime(),
+      isAllDay: timing.isAllDay,
+      timeLabel: timeLabel,
+      title: title,
+      location: location
+    });
+  }
+
+  events.sort((a, b) => {
+    if (a.isAllDay !== b.isAllDay) return a.isAllDay ? -1 : 1;
+    return a.sortMs - b.sortMs;
+  });
+  return events;
+}
+
+
+/**
+ * Loads open tasks with alarm_datetime today ("Scheduled Tasks")
+ * and the first 10 open tasks from the "Today's Tasks" list.
+ */
+function loadTodaysTasksSummary(tasksSpreadsheet, allSheets, todayStart, todayEnd, userAccount, tz) {
+  const tasksSheet = tasksSpreadsheet.getSheetByName(TASKS_SHEET_TAB_NAME) ||
+                     allSheets.find(s => s.getName().trim().toLowerCase() === TASKS_SHEET_TAB_NAME.toLowerCase());
+  if (!tasksSheet) return { scheduledTasks: [], todaysTasks: [] };
+
+  const taskData = tasksSheet.getDataRange().getValues();
+  if (!taskData || taskData.length < 2) return { scheduledTasks: [], todaysTasks: [] };
+
+  const headerRow = taskData[0].map(h => String(h || '').trim().toLowerCase());
+  const findCol = (names) => {
+    for (let i = 0; i < names.length; i++) {
+      const idx = headerRow.indexOf(names[i].toLowerCase());
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const colIdx = {
+    account: findCol(['account']),
+    categoryId: findCol(['category_id', 'category', 'list_id', 'list', 'list_name']),
+    text: findCol(['text', 'title', 'task']),
+    status: findCol(['status']),
+    isCancelled: findCol(['is_cancelled', 'cancelled']),
+    dateCompleted: findCol(['date_completed', 'completed_at']),
+    alarm: findCol(['alarm_datetime'])
+  };
+
+  if (colIdx.text === -1) return { scheduledTasks: [], todaysTasks: [] };
+
+  const categoriesContext = loadAppCategoriesContext(tasksSpreadsheet, allSheets, taskData, colIdx, userAccount);
+  const scheduledTasks = [];
+  const todaysTasks = [];
+
+  for (let r = 1; r < taskData.length; r++) {
+    const row = taskData[r];
+    const title = String(row[colIdx.text] || '').trim();
+    if (!title) continue;
+
+    if (colIdx.account !== -1 && userAccount) {
+      const rowAcc = String(row[colIdx.account] || '').trim().toLowerCase();
+      if (rowAcc && rowAcc !== userAccount) continue;
+    }
+
+    const status = colIdx.status !== -1 ? String(row[colIdx.status] || 'open').trim().toLowerCase() : 'open';
+    const isCancelledFlag = colIdx.isCancelled !== -1 && (
+      row[colIdx.isCancelled] === true ||
+      String(row[colIdx.isCancelled]).trim().toLowerCase() === 'true' ||
+      row[colIdx.isCancelled] === 1
+    );
+    const isCompleted = status === 'completed' || (colIdx.dateCompleted !== -1 && Boolean(parseSheetDate(row[colIdx.dateCompleted])));
+    if (status === 'cancelled' || isCancelledFlag || isCompleted) continue;
+
+    const rawCat = colIdx.categoryId !== -1 ? String(row[colIdx.categoryId] || '').trim() : '';
+    const resolvedListName = rawCat
+      ? ((categoriesContext.appListsById[rawCat] && categoriesContext.appListsById[rawCat].name) || defaultCategoryDisplayName(rawCat))
+      : '';
+
+    if (colIdx.alarm !== -1 && row[colIdx.alarm]) {
+      const alarmDate = parseSheetDate(row[colIdx.alarm]);
+      if (alarmDate && alarmDate >= todayStart && alarmDate <= todayEnd) {
+        scheduledTasks.push({
+          sortMs: alarmDate.getTime(),
+          timeLabel: Utilities.formatDate(alarmDate, tz, 'h:mm a'),
+          title: title,
+          listName: resolvedListName
+        });
+      }
+    }
+
+    if (todaysTasks.length < 10 && (rawCat.toLowerCase() === 'today' || resolvedListName.trim().toLowerCase() === "today's tasks")) {
+      todaysTasks.push({ title: title });
+    }
+  }
+
+  scheduledTasks.sort((a, b) => a.sortMs - b.sortMs);
+  return { scheduledTasks: scheduledTasks, todaysTasks: todaysTasks };
+}
+
+
+/**
+ * Formats Today's Plan into plain text and HTML email bodies.
+ */
+function formatTodaysPlanEmail(dateLabel, calendarEvents, scheduledTasks, todaysTasks) {
+  const esc = (s) => String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+  const plainLines = [`Today's Plan — ${dateLabel}`, ''];
+  plainLines.push('Calendar Events:');
+  if (calendarEvents.length === 0) {
+    plainLines.push('  (None)');
+  } else {
+    calendarEvents.forEach(ev => {
+      const loc = ev.location ? ` (${ev.location})` : '';
+      plainLines.push(`  - [${ev.timeLabel}] ${ev.title}${loc}`);
+    });
+  }
+
+  plainLines.push('', 'Scheduled Tasks:');
+  if (scheduledTasks.length === 0) {
+    plainLines.push('  (None)');
+  } else {
+    scheduledTasks.forEach(t => {
+      const listSuffix = t.listName ? ` [${t.listName}]` : '';
+      plainLines.push(`  - [${t.timeLabel}] ${t.title}${listSuffix}`);
+    });
+  }
+
+  plainLines.push('', "Today's Tasks (First 10):");
+  if (todaysTasks.length === 0) {
+    plainLines.push('  (None)');
+  } else {
+    todaysTasks.forEach((t, idx) => {
+      plainLines.push(`  ${idx + 1}. ${t.title}`);
+    });
+  }
+
+  const eventsHtml = calendarEvents.length === 0
+    ? '<p><em>None</em></p>'
+    : '<ul>' + calendarEvents.map(ev => {
+      const loc = ev.location ? ` <em>(${esc(ev.location)})</em>` : '';
+      return `<li><strong>${esc(ev.timeLabel)}</strong> — ${esc(ev.title)}${loc}</li>`;
+    }).join('') + '</ul>';
+
+  const scheduledHtml = scheduledTasks.length === 0
+    ? '<p><em>None</em></p>'
+    : '<ul>' + scheduledTasks.map(t => {
+      const listSuffix = t.listName ? ` <em>(${esc(t.listName)})</em>` : '';
+      return `<li><strong>${esc(t.timeLabel)}</strong> — ${esc(t.title)}${listSuffix}</li>`;
+    }).join('') + '</ul>';
+
+  const todaysHtml = todaysTasks.length === 0
+    ? '<p><em>None</em></p>'
+    : '<ol>' + todaysTasks.map(t => `<li>${esc(t.title)}</li>`).join('') + '</ol>';
+
+  const htmlBody =
+    `<div style="font-family: Arial, sans-serif; line-height: 1.5; color: #222;">` +
+    `<h2>Today's Plan — ${esc(dateLabel)}</h2>` +
+    `<h3>Calendar Events</h3>${eventsHtml}` +
+    `<h3>Scheduled Tasks</h3>${scheduledHtml}` +
+    `<h3>Today's Tasks</h3>${todaysHtml}` +
+    `</div>`;
+
+  return { plainBody: plainLines.join('\n'), htmlBody: htmlBody };
 }
