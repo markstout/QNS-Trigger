@@ -472,23 +472,30 @@ function triggered_processEmailsToDoc() {
   }
 
 
+  const requiredPrefs = ["notesEmail", "yourGmailAddress", "gmailPendingFolder", "notesFolder", "notesEmailArchiveFolder"];
+  const missing = [];
+  const empty = [];
+  for (const key of requiredPrefs) {
+    if (!(key in preferences)) {
+      missing.push(key);
+    } else if (!preferences[key]) {
+      empty.push(`${key}=${JSON.stringify(preferences[key])}`);
+    }
+  }
+
+  if (missing.length > 0 || empty.length > 0) {
+    if (missing.length > 0) Logger.log(`Missing required preferences: ${missing.join(", ")}.`);
+    if (empty.length > 0) Logger.log(`Empty or false required preferences: ${empty.join(", ")}.`);
+    Logger.log("Aborting email processing.");
+    Logger.log(`Available preference keys loaded: [${Object.keys(preferences).join(", ")}]`);
+    return;
+  }
+
   const notesEmailAddress = preferences.notesEmail;
   const yourGmailAddress = preferences.yourGmailAddress;
   const rawNotesEmailLabel = preferences.gmailPendingFolder;
   const noteDocFolder = preferences.notesFolder;
   const notesEmailArchiveFolder = preferences.notesEmailArchiveFolder;
-  
-  if (!notesEmailAddress || !yourGmailAddress || !rawNotesEmailLabel || !noteDocFolder || !notesEmailArchiveFolder) {
-    const missing = [];
-    if (!notesEmailAddress) missing.push("notesEmail");
-    if (!yourGmailAddress) missing.push("yourGmailAddress");
-    if (!rawNotesEmailLabel) missing.push("gmailPendingFolder");
-    if (!noteDocFolder) missing.push("notesFolder");
-    if (!notesEmailArchiveFolder) missing.push("notesEmailArchiveFolder");
-    Logger.log(`Missing one or more required preferences: ${missing.join(", ")}. Aborting.`);
-    Logger.log(`Available preference keys loaded: [${Object.keys(preferences).join(", ")}]`);
-    return;
-  }
   
   // Default to "Attachments" if preference is missing, and ensure folder creation.
   const attachmentFolderName = preferences.attachmentFolder || "Attachments"; 
@@ -1209,7 +1216,8 @@ function loadPreferences() {
       if (key !== null && key !== undefined) {
         const trimmedKey = String(key).trim();
         // Skip potential headers or empty keys
-        if (trimmedKey && trimmedKey.toLowerCase() !== "parameter" && trimmedKey.toLowerCase() !== "key" && trimmedKey.toLowerCase() !== "property") {
+        const lowerKey = trimmedKey.toLowerCase();
+        if (trimmedKey && lowerKey !== "parameter" && lowerKey !== "key" && lowerKey !== "property" && lowerKey !== "setting") {
           let processedVal = val;
           if (typeof val === 'string') {
             const trimmedVal = val.trim();
@@ -1243,6 +1251,7 @@ function loadPreferences() {
     }
 
 
+    Logger.log(`Loaded preferences from "${ss.getName()}" (${ss.getUrl()}) tab "${PREFERENCE_SHEET_TAB_NAME}".`);
     return preferences;
   } catch (e) {
     Logger.log(`A critical error occurred while loading preferences from sheet: ${e.toString()}`);
